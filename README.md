@@ -168,6 +168,8 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+在 Intel Mac 上，`cryptography` 沒有現成的安裝檔，pip 會從原始碼編譯，要先裝好 Rust（`brew install rust`），編譯約兩分鐘。Apple Silicon 與 Linux 不用。
+
 `requirements.txt` 連同間接相依與每個檔案的雜湊一起鎖住，雜湊對不上 pip 會拒絕安裝。不要手改它：要新增或升級套件，改 `requirements.in`，再照該檔開頭的指令用 `uv pip compile` 重新產生。
 
 ### 3. 設定環境變數
@@ -510,6 +512,8 @@ python3.12 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 ```
+
+On an Intel Mac there is no prebuilt `cryptography` package, so pip compiles it from source; install Rust first (`brew install rust`), and expect about two minutes of compiling. Apple Silicon and Linux do not need this.
 
 `requirements.txt` pins indirect dependencies and every file's hash; pip refuses to install on a hash mismatch. Do not edit it by hand: to add or upgrade a package, edit `requirements.in` and regenerate with `uv pip compile` as described at the top of that file.
 

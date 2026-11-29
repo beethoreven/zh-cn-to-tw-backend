@@ -19,10 +19,9 @@ google-auth==2.63.1
 # 測試把 LLM 呼叫換成假的、驗不到，要用真的 LLM 跑過 Stage 1／3 才能換。
 anthropic==0.125.0
 google-genai==2.34.0
-# google-auth 的相依。49.0 起不再提供 macOS Intel (x86_64) wheel，Intel Mac 上會改成
-# 從原始碼編譯（需要 Rust）而卡住，所以只有 macOS（本機開發）停在 48.0.1，也就是
-# macOS Intel 還有 wheel 的最後一版。Render 跑的是 Linux，用最新版：48.0.1 有
-# 49.0、50.0 才修掉的已公開弱點（憑證路徑建構、名稱限制、PKCS#7 解密），這個
-# 後端都沒用到那些功能，但正式環境不該留著。
-cryptography==50.0.2 ; sys_platform != "darwin"
-cryptography==48.0.1 ; sys_platform == "darwin"
+# google-auth 的相依，明列出來是為了釘住修掉已公開弱點的版本（49.0、50.0 修了
+# 憑證路徑建構、名稱限制、PKCS#7 解密的問題）。49.0 起沒有 macOS Intel (x86_64)
+# 的 wheel，在 Intel Mac 上安裝會從原始碼編譯：要先裝好 Rust（例如
+# brew install rust），編譯約兩分鐘，OpenSSL 用系統找得到的那一份。
+# Apple Silicon 與 Linux 有 wheel，不受影響。
+cryptography==50.0.2
