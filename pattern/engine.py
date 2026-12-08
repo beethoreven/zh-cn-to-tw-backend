@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from pattern.template import PUNCT_MAP, CompiledTemplate
 
 _DIGIT = re.compile(r"[0-9]")
-_PUNCT_CHARS = re.compile("[" + re.escape("".join(PUNCT_MAP)) + "]")
 
 
 @dataclass
