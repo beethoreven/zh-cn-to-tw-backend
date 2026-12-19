@@ -28,8 +28,12 @@ def list_projects() -> list[dict]:
 
 def list_projects_by_owner(owner_id: int) -> list[dict]:
     """列出某個使用者可以選的專案，給主介面「本案處理劇本」下拉選單用：
-    自己是負責人之一（owner_1/owner_2/owner_3 任何一格填的是他）的專案，
-    加上所有人都能選的共用「個人專案」（config.PERSONAL_PROJECT_ID）。
+    自己是負責人之一（owner_1/owner_2/owner_3 任何一格填的是他）、而且還沒
+    結案（status 不是 closed）的專案，加上所有人都能選的共用「個人專案」
+    （config.PERSONAL_PROJECT_ID）。結案的專案不再列出，否則負責人的清單
+    只會越來越長；個人專案不論狀態都要列，它不是一個會結案的案子。
+    status 是 NULL 時照樣列出（NULL != 'closed' 在 SQL 是 NULL，不寫
+    IS NULL 會把它漏掉）。
     前端只用 id/name；是不是個人專案，前後端都是用固定 id 判斷，不看
     負責人欄位。"""
     conn, cur = get_ready_conn()
@@ -37,9 +41,12 @@ def list_projects_by_owner(owner_id: int) -> list[dict]:
         cur.execute(
             sql(
                 "SELECT id, name FROM projects "
-                "WHERE owner_1 = ? OR owner_2 = ? OR owner_3 = ? OR id = ? ORDER BY id"
+                "WHERE id = ? "
+                "OR ((owner_1 = ? OR owner_2 = ? OR owner_3 = ?) "
+                "AND (status IS NULL OR status != ?)) "
+                "ORDER BY id"
             ),
-            (owner_id, owner_id, owner_id, config.PERSONAL_PROJECT_ID),
+            (config.PERSONAL_PROJECT_ID, owner_id, owner_id, owner_id, "closed"),
         )
         return [{"id": row[0], "name": row[1]} for row in cur.fetchall()]
     finally:
