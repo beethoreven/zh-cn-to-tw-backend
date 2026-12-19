@@ -621,6 +621,7 @@ def _parse_bounded_int(raw_value, default, lo, hi, field_name):
 def _parse_model(raw_value):
     if raw_value is None or raw_value == "":
         return config.GEMINI_MODEL
+    raw_value = config.RETIRED_MODEL_ALIASES.get(raw_value, raw_value)
     if raw_value not in config.ALL_MODELS:
         raise ValueError(f"未知的 model：{raw_value}")
     return raw_value
@@ -673,6 +674,27 @@ def _consume_claude_quota(model: str):
     return None
 
 
+def _require_open_project(project_id: int) -> dict:
+    """新工作只能掛在還沒結案的專案上：結案（status 是 closed）的專案
+    已經不出現在負責人的下拉選單，但專案 id 是用戶端每次送上來的，
+    光靠選單不列出擋不住舊畫面留著的選擇或直接送 id 的請求，這裡才是
+    真正擋住的地方。每次建立新工作都檢查（不只會呼叫 LLM 的時候），
+    所以 Stage 1 做完後專案才被結案，接著跑的 Stage 2 分析、Stage 3 校對
+    也會被擋；已經在跑或跑完的工作不受影響。個人專案
+    （config.PERSONAL_PROJECT_ID）不是會結案的案子，不論狀態都放行。
+    不合規則拋 ValueError，呼叫端轉成 400，錯誤字串會直接顯示給使用者
+    （舊版殼也是），所以要寫成使用者看得懂、知道怎麼做的句子。"""
+    project = admin_projects.get_project(project_id)
+    if project is None:
+        raise ValueError(f"找不到 id={project_id} 的專案")
+    if project_id != config.PERSONAL_PROJECT_ID and project["status"] == "closed":
+        # 不帶專案名稱：project id 是請求帶來的，不是負責人也能送，帶名稱
+        # 等於讓任何登入者用 id 查出別人的結案專案叫什麼。提醒先下載：
+        # 前端換專案會清掉這次已經跑出來的結果
+        raise ValueError("這個專案已經結案，不能再處理新的劇本。請先下載目前的結果，再改選其他專案")
+    return project
+
+
 def _validate_project_and_model(project_id: int, model: str) -> None:
     """檢查這次呼叫的 project/model 組合合不合規則，不合規就拋
     ValueError（呼叫端都已經在 try/except ValueError 裡，會被接住轉成
@@ -683,9 +705,7 @@ def _validate_project_and_model(project_id: int, model: str) -> None:
     真正擋掉未授權存取的地方（前端只是視覺提示）。刻意用固定 id 判斷
     是不是個人專案，不是看負責人欄位是不是 NULL——見 config.PERSONAL_PROJECT_ID
     的說明。"""
-    project = admin_projects.get_project(project_id)
-    if project is None:
-        raise ValueError(f"找不到 id={project_id} 的專案")
+    _require_open_project(project_id)
     if project_id != config.PERSONAL_PROJECT_ID:
         return  # 一般專案沒有這些額外限制
 
@@ -723,6 +743,8 @@ def create_job_from_ocr_text():
         }
         if settings["enable_preprocess"]:
             _validate_project_and_model(settings["project"], settings["model"])
+        else:
+            _require_open_project(settings["project"])
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -1062,6 +1084,8 @@ def start_pattern_analysis(job_id):
         # 沒有字詞類的修改就不會呼叫 LLM，不需要擋個人專案的額度
         if word_hits:
             _validate_project_and_model(project, model)
+        else:
+            _require_open_project(project)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -1139,6 +1163,7 @@ def get_review_options():
 def _parse_review_model(raw_value):
     if raw_value is None or raw_value == "":
         return config.DEFAULT_REVIEW_MODEL
+    raw_value = config.RETIRED_MODEL_ALIASES.get(raw_value, raw_value)
     if raw_value not in config.ALL_MODELS:
         raise ValueError(f"未知的 model：{raw_value}")
     return raw_value
