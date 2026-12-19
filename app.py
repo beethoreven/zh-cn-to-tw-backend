@@ -714,17 +714,91 @@ def _validate_project_and_model(project_id: int, model: str) -> None:
         raise ValueError("個人專案不能使用 Claude Model")
 
 
+MAX_LAYOUT_LINES = 200_000
+MAX_LAYOUT_LINE_CHARS = 5_000
+_LAYOUT_NUMBERS = ("left", "right", "y", "height")
+_LAYOUT_OPTIONAL_NUMBERS = ("ink_left", "ink_right")
+
+
+def _layout_number(value, what: str) -> float:
+    # bool 是 int 的子類別，要先排除；NaN/Infinity 會讓後面的中位數、比較全部失準
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value in (float("inf"), float("-inf")):
+        raise ValueError(f"layout 格式錯誤：{what} 不是數字")
+    return float(value)
+
+
+def _parse_layout(raw, pages: list[str]) -> list[dict]:
+    """Stage 1 依版面接行要的每一頁版面（格式見 pipeline/layout_join.py）。只留認得的
+    欄位、數字一律轉成 float，不合格式拋 ValueError（用戶端的 bug，不是使用者的錯）。"""
+    if not isinstance(raw, list) or len(raw) != len(pages):
+        raise ValueError("layout 格式錯誤：頁數要跟 pages 一樣")
+    total = 0
+    out = []
+    for index, page in enumerate(raw, start=1):
+        if not isinstance(page, dict) or not isinstance(page.get("lines"), list):
+            raise ValueError(f"layout 格式錯誤：第 {index} 頁")
+        w = _layout_number(page.get("w"), f"第 {index} 頁的 w")
+        h = _layout_number(page.get("h"), f"第 {index} 頁的 h")
+        if w <= 0 or h <= 0:
+            raise ValueError(f"layout 格式錯誤：第 {index} 頁的大小")
+        pdf_page = page.get("pdf_page")
+        half = page.get("half")
+        clean = {
+            "w": w,
+            "h": h,
+            "pdf_page": pdf_page if isinstance(pdf_page, int) and not isinstance(pdf_page, bool) and pdf_page > 0 else None,
+            "half": half if half in ("left", "right") else None,
+            "lines": [],
+        }
+        total += len(page["lines"])
+        if total > MAX_LAYOUT_LINES:
+            raise ValueError(f"layout 太大：超過 {MAX_LAYOUT_LINES} 行")
+        for line in page["lines"]:
+            if not isinstance(line, dict) or not isinstance(line.get("text"), str) or len(line["text"]) > MAX_LAYOUT_LINE_CHARS:
+                raise ValueError(f"layout 格式錯誤：第 {index} 頁的行")
+            item = {"text": line["text"]}
+            for key in _LAYOUT_NUMBERS:
+                item[key] = _layout_number(line.get(key), f"第 {index} 頁的 {key}")
+            for key in _LAYOUT_OPTIONAL_NUMBERS:
+                if line.get(key) is not None:
+                    item[key] = _layout_number(line[key], f"第 {index} 頁的 {key}")
+            clean["lines"].append(item)
+        out.append(clean)
+    return out
+
+
 @app.post("/api/jobs/from-ocr-text")
 @require_auth
 def create_job_from_ocr_text():
     """Stage 1 唯一的入口：PDF 已經在使用者本機做完 OCR（11+ 走
     zh-cn-to-tw-ocr-service，10.15 走 App 內嵌的 Tesseract），這裡只接手
-    OpenCC 簡轉繁 + LLM 前置處理。backend 不碰 PDF、不跑 OCR——原本伺服器端
-    OCR 的 POST /api/jobs 已經拔掉，見 README「為什麼 OCR 搬到使用者本機」。"""
+    之後的處理。backend 不碰 PDF、不跑 OCR——原本伺服器端 OCR 的 POST /api/jobs
+    已經拔掉，見 README「為什麼 OCR 搬到使用者本機」。
+
+    有帶 layout（每一行在頁面上的位置）就依版面用程式接行，完全不呼叫 LLM（見
+    pipeline/layout_join.py）；沒帶的是還不會送版面的舊版 App，照舊走 OpenCC
+    簡轉繁＋選配的 LLM 前置處理。"""
     data = request.get_json(silent=True) or {}
     pages = data.get("pages")
     if not isinstance(pages, list) or not pages or not all(isinstance(p, str) for p in pages):
         return jsonify({"error": "缺少或格式錯誤的 pages（應為文字陣列）"}), 400
+
+    if data.get("layout") is not None:
+        try:
+            settings = {
+                "layout": _parse_layout(data.get("layout"), pages),
+                "file_name": data.get("file_name"),
+                "user_email": request.user_email,
+                "project": _require_project_id(data.get("project")),
+            }
+            _require_open_project(settings["project"])
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        job_id = job_manager.create_job(original_filename=settings["file_name"], user_email=request.user_email)
+        threading.Thread(
+            target=run_refine_only_pipeline, args=(job_id, pages, len(pages), settings), daemon=True
+        ).start()
+        return jsonify({"job_id": job_id}), 202
 
     try:
         settings = {
@@ -849,6 +923,8 @@ def get_job(job_id):
             "has_result": job["result_text"] is not None,
             # 工作被中斷時，前端要知道還有沒有部分成果可以收尾
             "has_partial": bool(job.get("partial_text")),
+            # Stage 1 依版面接行的工作才有分段紀錄（見 GET .../layout-record）
+            "has_layout_record": bool(job.get("layout_record")),
         }
     )
 
@@ -913,6 +989,29 @@ def _send_text_as(text: str, fmt: str, basename: str):
         mimetype="text/plain; charset=utf-8",
         as_attachment=True,
         download_name=f"{basename}.txt",
+    )
+
+
+@app.get("/api/jobs/<job_id>/layout-record")
+@require_auth
+def download_layout_record(job_id):
+    """Stage 1 依版面接行的分段紀錄：刪掉的每一行、每一處換行接起來還是換段、
+    依據哪一條規則和量到的數字。結果哪裡接錯、斷錯、少了一行，從這裡查得到原因。
+    內容可能很長（一本書幾千行），所以不放進輪詢的 logs，另外下載。"""
+    job, err = _get_owned_job(job_id)
+    if err:
+        return err
+    if not job.get("layout_record"):
+        return jsonify({"error": "這個工作沒有分段紀錄"}), 404
+    basename = _download_basename(job.get("original_filename"), job_id)
+    # 帶 BOM，理由跟修改報告一樣：這份是給人看的，舊版記事本之類的編輯器
+    # 才不會把中文認成亂碼
+    buffer = io.BytesIO(("\ufeff" + job["layout_record"]).encode("utf-8"))
+    return send_file(
+        buffer,
+        mimetype="text/plain; charset=utf-8",
+        as_attachment=True,
+        download_name=f"{basename}_分段紀錄.txt",
     )
 
 

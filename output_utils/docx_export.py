@@ -10,13 +10,19 @@ from docx.text.hyperlink import Hyperlink
 
 
 def text_to_docx_bytes(text: str) -> bytes:
+    """段落之間是 \\n\\n；兩個段落分隔中間夾著的空段落（\\n\\n\\n\\n）是 PDF 上的
+    空行（Stage 1 依版面接行留下的，或上傳的 docx 本來就有的空段落），匯出成一個
+    空的段落。"""
     document = Document()
-    # 每一行都當成獨立段落（Word 的「¶」），不是段落內的軟換行
-    # （Word 的「↵」）——即使上游正規化過，這裡再切一次雙重保險，
-    # 避免殘留的單一換行在 docx 裡變成看不出來的軟換行。
-    for line in text.splitlines():
-        if line.strip():
-            document.add_paragraph(line)
+    for block in text.replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n\n"):
+        if not block:
+            document.add_paragraph("")
+            continue
+        # 段落裡面殘留的單一換行一樣拆成獨立段落（Word 的「¶」），不要變成段落內
+        # 看不出來的軟換行（Word 的「↵」）；只有空白的行不算內容，略過
+        for line in block.split("\n"):
+            if line.strip():
+                document.add_paragraph(line)
 
     buffer = io.BytesIO()
     document.save(buffer)

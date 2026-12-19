@@ -17,8 +17,9 @@
 修改，其他字元（包括空格、換行、空行、定位字元）原樣保留。run() 最後
 會自己驗證一次，對不上就直接拋例外，不讓有問題的結果流出去。
 
-段落編號：輸出文字裡「非空白的行」依序編號，跟下載成 docx 之後的段落
-順序一致（docx 匯出會略過空行，見 output_utils/docx_export.py）。
+段落編號：輸出文字裡「非空白的行」依序編號，跟下載成 docx 之後「有字的
+段落」順序一致（PDF 上的空行在 docx 裡是空段落，不編號，見
+output_utils/docx_export.py）。
 """
 
 from __future__ import annotations
@@ -81,6 +82,11 @@ def _convert_punct(line: str, counts: dict[str, int]) -> tuple[str, list[int], i
         else:
             out.append(ch)
     return "".join(out), positions, skipped
+
+
+def to_fullwidth_punct(line: str) -> str:
+    """只做第 1 步（半形標點轉全形），給 Stage 1 依版面接行用，兩邊轉法才會一樣。"""
+    return _convert_punct(line, {})[0]
 
 
 def _apply_rules(line: str, compiled: CompiledTemplate) -> tuple[str, list[RuleHit]]:

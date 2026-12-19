@@ -30,7 +30,9 @@ from jobs import job_manager
 from llm_utils.errors import OutputTruncatedError, QuotaExceededError, TransientAPIError
 from llm_utils.prompts import resolve_refine_items
 from validators.output_length import content_length, exceeds_max_output
+from output_utils.punct_normalize import normalize_paragraphs as normalize_punct_paragraphs
 from output_utils.text_normalize import normalize_paragraph_breaks
+from pipeline import layout_join
 from validators.simplified_check import find_residual_simplified
 
 
@@ -333,10 +335,66 @@ def run_refine_stage(job_id: str, raw_pages: list[str], total_pages: int, settin
     job_manager.set_result(job_id, result_text)
 
 
+_RECORD_LEGEND = (
+    "Stage 1 分段紀錄：依 PDF 版面刪掉的每一行、每一處換行的判斷。\n"
+    "「…上一行結尾」⏎「下一行開頭…」是 PDF 上換行的地方；「差 a~b 格」是上一行離寫滿還差幾個字"
+    "（量墨跡的、數字數的，取小的與大的），負的代表比版心還寬；版心、左緣、墨跡的數字是像素。\n"
+)
+
+
+def run_layout_stage(job_id: str, layout: list[dict], settings: dict) -> None:
+    """依 PDF 版面用程式刪掉頁首頁尾與頁碼、接行分段、整理標點，不呼叫 LLM
+    （見 pipeline/layout_join.py、output_utils/punct_normalize.py）。
+
+    PDF 上的空行在結果裡是一個空段落（段落之間本來就是 \\n\\n，空段落就是
+    \\n\\n\\n\\n），docx 匯出成空的段落。這裡不跑 normalize_paragraph_breaks：
+    它會把連續換行全部壓成一個段落分隔，空行就不見了。"""
+    job_manager.append_log(job_id, "本次處理：依 PDF 版面刪掉頁首頁尾與頁碼、接行分段、整理標點（不使用 LLM）")
+    record = [_RECORD_LEGEND]
+    try:
+        joined = layout_join.join_layout(layout, snippet=convert_to_traditional)
+        paragraphs = joined.paragraphs
+        record += joined.record
+        if joined.removed:
+            detail = "、".join(f"{why} {n} 行" for why, n in joined.removed.items())
+            job_manager.append_log(job_id, f"刪掉 {sum(joined.removed.values())} 行：{detail}")
+        else:
+            job_manager.append_log(job_id, "沒有找到要刪的頁首頁尾或頁碼")
+        if joined.decisions:
+            job_manager.append_log(job_id, "換行處：" + "、".join(f"{k} {v} 處" for k, v in joined.decisions.items()))
+    except Exception as exc:  # noqa: BLE001
+        # 判斷本身出了沒預料到的狀況：不接行、不刪任何一行，每一行各自一段，
+        # 內容一個字都不會少，使用者還是拿得到結果
+        paragraphs = [l["text"].strip() for p in layout for l in p["lines"] if l["text"].strip()]
+        record.append(f"依版面接行失敗：{exc}。改成每一行各自一段，頁首頁碼也都沒有刪")
+        job_manager.append_log(
+            job_id, f"依版面接行失敗：{exc}，改成每一行各自一段（頁首頁碼也沒有刪）", level="error"
+        )
+
+    # 段落之間的 \n\n 跟空段落都不會被簡轉繁動到，轉完照原樣切回段落
+    paragraphs = convert_to_traditional("\n\n".join(paragraphs)).split("\n\n") if paragraphs else []
+    paragraphs, notes, stats = normalize_punct_paragraphs(paragraphs)
+    record += notes
+    if stats["補結尾引號"] or stats["引號不成對"]:
+        job_manager.append_log(
+            job_id,
+            f"引號：補了 {stats['補結尾引號']} 處段尾的結尾引號，{stats['引號不成對']} 段引號不成對（留給校對）",
+            level="warning" if stats["引號不成對"] else "info",
+        )
+    job_manager.set_fields(job_id, layout_record="\n".join(record))
+    job_manager.append_log(job_id, "完成。每一個刪除與換行的判斷都在「分段紀錄」裡，可以另外下載")
+    job_manager.set_result(job_id, "\n\n".join(paragraphs))
+
+
 def run_refine_only_pipeline(job_id: str, raw_pages: list[str], total_pages: int, settings: dict | None = None):
-    """OCR 已經在使用者本機做完，這裡只跑潤飾那一半，外面包一層錯誤保底。"""
+    """OCR 已經在使用者本機做完，這裡只跑之後那一半，外面包一層錯誤保底。
+    有版面（settings["layout"]）的走程式接行，沒有的是舊版 App，走原本的
+    簡轉繁＋選配的 LLM 前置處理。"""
     job_manager.set_status(job_id, "running")
     try:
+        if settings and settings.get("layout"):
+            run_layout_stage(job_id, settings["layout"], settings)
+            return
         run_refine_stage(job_id, raw_pages, total_pages, settings)
     except Exception as exc:  # noqa: BLE001
         job_manager.append_log(job_id, f"發生錯誤：{exc}", level="error")
