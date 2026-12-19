@@ -189,4 +189,14 @@ old_id_job = wait_done(r.get_json()["job_id"])
 check("...runs on the current Claude model", old_id_job["status"] == "done" and refine_models[-1] == CLAUDE, refine_models[-1:])
 check("...and is counted", used("boss@example.com") == boss_before + 1, used("boss@example.com"))
 
+# 用量統計：每個 model 都帶顯示名稱（含已不再提供的），美金照牌價算
+backend_app.get_usd_twd_rate = lambda: 30.0
+usage_resp = backend_app._claude_usage_response(lambda m: {"input_tokens": 1_000_000, "output_tokens": 1_000_000})["models"]
+check("usage: current model labelled", usage_resp[CLAUDE]["label"] == config.ALL_MODELS[CLAUDE]["label"], usage_resp.get(CLAUDE))
+check("usage: retired Haiku 4.5 labelled and priced at $1 / $5",
+      usage_resp["claude-haiku-4-5-20251001"]["label"] == "Claude Haiku 4.5"
+      and usage_resp["claude-haiku-4-5-20251001"]["usd_cost"] == 6.0
+      and usage_resp["claude-haiku-4-5-20251001"]["twd_cost"] == 180.0, usage_resp.get("claude-haiku-4-5-20251001"))
+check("usage: Haiku 5.5 priced at $0.10 / $0.50", usage_resp[CLAUDE]["usd_cost"] == 0.6, usage_resp.get(CLAUDE))
+
 raise SystemExit(0 if harness.summary("claude quota") else 1)

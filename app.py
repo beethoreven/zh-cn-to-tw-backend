@@ -522,7 +522,7 @@ def get_usage():
 
 
 def _claude_usage_response(usage_by_model_fn) -> dict:
-    """共用邏輯：把「查出來的 token 數」轉成 {model: {tokens, usd_cost, twd_cost}}
+    """共用邏輯：把「查出來的 token 數」轉成 {model: {label, tokens, usd_cost, twd_cost}}
     的回應格式。usage_by_model_fn(model) 要回傳 {"input_tokens":.., "output_tokens":..}。
 
     費用是本工具自己記的 token 數乘上目前查到的官方牌價換算出來的參考值，
@@ -537,6 +537,7 @@ def _claude_usage_response(usage_by_model_fn) -> dict:
             + usage["output_tokens"] / 1_000_000 * pricing["output"]
         )
         result[model] = {
+            "label": config.ALL_MODELS.get(model, {}).get("label") or config.RETIRED_MODEL_LABELS.get(model, model),
             "input_tokens": usage["input_tokens"],
             "output_tokens": usage["output_tokens"],
             "usd_cost": round(usd_cost, 4),

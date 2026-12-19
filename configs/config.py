@@ -187,6 +187,10 @@ CLAUDE_PRICING = {
     "claude-haiku-4-5-20251001": {"input": 1.0, "output": 5.0},
 }
 
+# 已不再提供的 model 的顯示名稱。ALL_MODELS 只列現在能選的，用量統計卻還會
+# 列出這些 model 過去的用量，名稱從這裡找。
+RETIRED_MODEL_LABELS = {"claude-haiku-4-5-20251001": "Claude Haiku 4.5"}
+
 # 每個 review 批次涵蓋幾個字送去校對，用字數而非頁數（Stage 1 輸出已經不保留頁界）
 REVIEW_BATCH_CHARS = int(os.environ.get("REVIEW_BATCH_CHARS", "1000"))
 REVIEW_BATCH_CHARS_MIN = 500
