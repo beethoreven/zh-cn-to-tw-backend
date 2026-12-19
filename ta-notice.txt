@@ -19,7 +19,7 @@ Claude是儲值制要收費，還有更貴的Model，實驗後決定直接不放
 其他非Flash Lite的Gemini Model，額度太少也常常出錯，決定拔掉了。
 
 因此實務操作上，我建議評估你們願意逐字檢查的意願，如果負擔不至於太重：
-Stage 1用Gemini，額度不足再用Claude Haiku 4.5。
+Stage 1用Gemini，額度不足再用Claude Haiku 5.5。
 Stage 3用Gemini 3.1或3.5，而且Stage 2可以多跑幾次沒關係。
 
 若有付費token被使用，我這裡可以查詢到是哪個檔案還有使用者操作的，費用會從案主的總報價中扣除後，按照比例計算抽成後發放（亦即我也會分攤不是使用者全出）。

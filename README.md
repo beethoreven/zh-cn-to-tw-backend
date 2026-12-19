@@ -277,9 +277,9 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres python 
 | `PDF_RENDER_DPI` | `200` | 前端 DPI 欄位的預設值 |
 | `REVIEW_BATCH_CHARS` | `1000` | Stage 3 每批幾個字 |
 | `REVIEW_MAX_RETRY` | `3` | Stage 3 與分析報告單批失敗最多重試幾次 |
-| `CLAUDE_MAX_OUTPUT_TOKENS` | `8192` | Claude 單次輸出上限 |
-| `CLAUDE_HAIKU_PRICE_INPUT` | `1.0` | Claude Haiku 輸入單價，計算花費用 |
-| `CLAUDE_HAIKU_PRICE_OUTPUT` | `5.0` | Claude Haiku 輸出單價，計算花費用 |
+| `CLAUDE_MAX_OUTPUT_TOKENS` | `16000` | Claude 單次輸出上限 |
+| `CLAUDE_HAIKU_PRICE_INPUT` | `0.1` | Claude Haiku 輸入單價，計算花費用 |
+| `CLAUDE_HAIKU_PRICE_OUTPUT` | `0.5` | Claude Haiku 輸出單價，計算花費用 |
 | `LLM_CALL_TIMEOUT_SECONDS` | `90` | 單次 LLM 呼叫的逾時秒數 |
 | `BATCH_DELAY_SECONDS` | `3` | 批次之間等幾秒，避免撞到每分鐘請求上限 |
 | `QUOTA_RETRY_BASE_DELAY_SECONDS` | `20` | 遇到 429 的退避基準秒數，第 N 次重試等 N 倍 |
@@ -622,9 +622,9 @@ Every other variable has a default (in `configs/config.py` or its own module); a
 | `PDF_RENDER_DPI` | `200` | default of the frontend DPI field |
 | `REVIEW_BATCH_CHARS` | `1000` | Stage 3 characters per batch |
 | `REVIEW_MAX_RETRY` | `3` | retries per failed batch for Stage 3 and the analysis report |
-| `CLAUDE_MAX_OUTPUT_TOKENS` | `8192` | Claude output limit per call |
-| `CLAUDE_HAIKU_PRICE_INPUT` | `1.0` | Claude Haiku input price, for cost calculation |
-| `CLAUDE_HAIKU_PRICE_OUTPUT` | `5.0` | Claude Haiku output price, for cost calculation |
+| `CLAUDE_MAX_OUTPUT_TOKENS` | `16000` | Claude output limit per call |
+| `CLAUDE_HAIKU_PRICE_INPUT` | `0.1` | Claude Haiku input price, for cost calculation |
+| `CLAUDE_HAIKU_PRICE_OUTPUT` | `0.5` | Claude Haiku output price, for cost calculation |
 | `LLM_CALL_TIMEOUT_SECONDS` | `90` | timeout per LLM call |
 | `BATCH_DELAY_SECONDS` | `3` | wait between batches to stay under per-minute limits |
 | `QUOTA_RETRY_BASE_DELAY_SECONDS` | `20` | base backoff on 429; retry N waits N times this |

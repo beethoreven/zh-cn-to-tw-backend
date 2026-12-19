@@ -23,12 +23,13 @@ from jobs import job_manager  # noqa: E402
 from llm_utils import claude_client, gemini_client  # noqa: E402
 from usage import claude_quota  # noqa: E402
 
-CLAUDE = "claude-haiku-4-5-20251001"
+CLAUDE = "claude-haiku-5-5"
 GEMINI = config.GEMINI_MODEL
 config.BATCH_DELAY_SECONDS = 0
 
 llm_calls = []
-claude_client.refine_text = lambda text, **k: (llm_calls.append("claude.refine"), text)[1]
+refine_models = []
+claude_client.refine_text = lambda text, **k: (llm_calls.append("claude.refine"), refine_models.append(k.get("model")), text)[2]
 claude_client.review_text = lambda text, **k: (llm_calls.append("claude.review"), "[]")[1]
 claude_client.analyze_pattern = lambda text, **k: (llm_calls.append("claude.analyze"), "[]")[1]
 gemini_client.refine_text = lambda text, **k: (llm_calls.append("gemini.refine"), text)[1]
@@ -80,6 +81,7 @@ check("1st Claude Stage 1: accepted", r.status_code == 202, r.get_json())
 first_job = wait_done(r.get_json()["job_id"])
 check("...and the job runs on Claude", first_job["status"] == "done" and "claude.refine" in llm_calls, (first_job["status"], llm_calls))
 check("counted once", used("u@example.com") == 1, used("u@example.com"))
+
 
 r = stage1("u@example.com", GEMINI)
 check("Gemini: accepted and not counted", r.status_code == 202 and used("u@example.com") == 1, (r.status_code, used("u@example.com")))
@@ -178,5 +180,13 @@ check("next month: the count starts over", r.status_code == 202 and used("u@exam
 claude_quota.current_month = real_month
 check("last month's count is kept separately", used("u@example.com") == 3, used("u@example.com"))
 check("month is Taiwan time, YYYY-MM", len(real_month()) == 7 and real_month()[4] == "-", real_month())
+
+# 換模型前就開著的頁面還會送舊 ID：照樣接受、換成現在的 model、照樣計次
+boss_before = used("boss@example.com")
+r = stage1("boss@example.com", "claude-haiku-4-5-20251001")
+check("retired Claude ID: accepted", r.status_code == 202, r.get_json())
+old_id_job = wait_done(r.get_json()["job_id"])
+check("...runs on the current Claude model", old_id_job["status"] == "done" and refine_models[-1] == CLAUDE, refine_models[-1:])
+check("...and is counted", used("boss@example.com") == boss_before + 1, used("boss@example.com"))
 
 raise SystemExit(0 if harness.summary("claude quota") else 1)

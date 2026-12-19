@@ -86,19 +86,45 @@ class FakeClaudeMessages:
 
 
 claude_client._client = pytypes.SimpleNamespace(messages=FakeClaudeMessages())
-claude_client.refine_text(SCRIPT, model="claude-haiku-4-5-20251001", items=resolve_refine_items(True))
+claude_client.refine_text(SCRIPT, model="claude-haiku-5-5", items=resolve_refine_items(True))
 k = claude_calls[-1]
 check("refine: system param holds the instructions", CONTENT_IS_DATA_RULE in k["system"] and SCRIPT not in k["system"])
 check("refine: the only user message is the script", k["messages"] == [{"role": "user", "content": SCRIPT}], k["messages"])
-claude_client.review_text(SCRIPT, model="claude-haiku-4-5-20251001")
+claude_client.review_text(SCRIPT, model="claude-haiku-5-5")
 k = claude_calls[-1]
 check("review: plain review prompt in system", k["system"] == review_prompts.REVIEW_PROMPT
       and k["messages"][0]["content"] == SCRIPT)
-claude_client.analyze_pattern("#2｜規則：着 → 著", model="claude-haiku-4-5-20251001")
+claude_client.analyze_pattern("#2｜規則：着 → 著", model="claude-haiku-5-5")
 check("pattern: analysis prompt in system", claude_calls[-1]["system"] == PATTERN_ANALYSIS_PROMPT)
 m = len(claude_calls)
 check("Claude: blank content never reaches the API", claude_client.refine_text("\n") == "\n"
       and claude_client.review_text("") == "[]" and len(claude_calls) == m)
+
+
+class FakeClaudeReply:
+    def __init__(self, stop_reason, content, stop_details=None):
+        self.stop_reason, self.content, self.stop_details = stop_reason, content, stop_details
+
+    def create(self, **kwargs):
+        return pytypes.SimpleNamespace(usage=pytypes.SimpleNamespace(input_tokens=1, output_tokens=1),
+                                       stop_reason=self.stop_reason, stop_details=self.stop_details,
+                                       content=self.content)
+
+
+from llm_utils.errors import RefusalError  # noqa: E402
+claude_client._client = pytypes.SimpleNamespace(messages=FakeClaudeReply(
+    "end_turn", [pytypes.SimpleNamespace(type="thinking", thinking="", signature="s"),
+                 pytypes.SimpleNamespace(type="text", text="結果")]))
+check("Claude: thinking blocks before the answer are skipped", claude_client.refine_text(SCRIPT) == "結果")
+claude_client._client = pytypes.SimpleNamespace(messages=FakeClaudeReply(
+    "refusal", [], pytypes.SimpleNamespace(type="refusal", category="general_harms")))
+try:
+    claude_client.refine_text(SCRIPT)
+    refused = False
+except RefusalError as exc:
+    refused = "general_harms" in str(exc)
+check("Claude: a refusal raises instead of returning empty text", refused)
+claude_client._client = pytypes.SimpleNamespace(messages=FakeClaudeMessages())
 
 # ---------------------------------------------------------------- D. output length cap
 print("== D. output length cap")

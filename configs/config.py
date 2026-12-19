@@ -148,7 +148,22 @@ AVAILABLE_MODELS = {
 # --- Stage 2：二次校對 ---
 
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-CLAUDE_MAX_OUTPUT_TOKENS = int(os.environ.get("CLAUDE_MAX_OUTPUT_TOKENS", "8192"))
+# 上限包含模型的思考：Haiku 5.5 預設會先思考再回答，思考用掉的 token 也算在
+# 這裡面，上限太緊會在還沒寫出結果前就被截斷（stop_reason=max_tokens）。
+CLAUDE_MAX_OUTPUT_TOKENS = int(os.environ.get("CLAUDE_MAX_OUTPUT_TOKENS", "16000"))
+
+# 目前提供的 Claude model。
+CLAUDE_MODEL = "claude-haiku-5-5"
+
+# 已不再提供、但還開著的舊頁面可能送來的 model ID → 現在對應的 model。
+# 前端的 model 選單是登入時向後端拿的，換模型前就開著的 App 會繼續送舊
+# ID；沒有這個對照會被擋成「未知的 model」，要重開 App 才能用。
+RETIRED_MODEL_ALIASES = {"claude-haiku-4-5-20251001": CLAUDE_MODEL}
+
+# 思考程度（low／medium／high／xhigh／max），越高越仔細、輸出 token 越多。
+# Haiku 5.5 不送時預設就是 medium，這裡明確送出，之後 API 改預設值也不會
+# 默默跟著變。
+CLAUDE_EFFORT = os.environ.get("CLAUDE_EFFORT", "medium")
 
 # Claude 每百萬 token 的價格（美元），只用來換算「本月使用量」的參考費用；
 # Anthropic 之後如果調整價格，這裡也要跟著更新（可用環境變數覆蓋，不用改程式碼）。
@@ -158,11 +173,18 @@ CLAUDE_MAX_OUTPUT_TOKENS = int(os.environ.get("CLAUDE_MAX_OUTPUT_TOKENS", "8192"
 # 這個價錢）。這裡也一併拿掉：usage_log 裡還留著過去的 model=claude-opus-5
 # 舊紀錄，但那份資料不會再被查詢/顯示，就讓它單純留在 DB 裡當歷史存檔，
 # 不用因為這裡少了對應的價格資訊而特地去處理那些舊資料。
+#
+# Haiku 5.5 的牌價分兩級：單次輸入 10 萬 token 以內 $0.10／$0.50，超過是
+# $0.50／$2.50。這個工具每批送出去的文字遠小於 10 萬 token，只用第一級。
+#
+# claude-haiku-4-5-20251001 已不再提供選用，價格留著：「本案使用 Claude
+# token 狀況」是專案累積至今的用量，拿掉就會少算換模型以前已經花掉的錢。
 CLAUDE_PRICING = {
-    "claude-haiku-4-5-20251001": {
-        "input": float(os.environ.get("CLAUDE_HAIKU_PRICE_INPUT", "1.0")),
-        "output": float(os.environ.get("CLAUDE_HAIKU_PRICE_OUTPUT", "5.0")),
+    CLAUDE_MODEL: {
+        "input": float(os.environ.get("CLAUDE_HAIKU_PRICE_INPUT", "0.1")),
+        "output": float(os.environ.get("CLAUDE_HAIKU_PRICE_OUTPUT", "0.5")),
     },
+    "claude-haiku-4-5-20251001": {"input": 1.0, "output": 5.0},
 }
 
 # 每個 review 批次涵蓋幾個字送去校對，用字數而非頁數（Stage 1 輸出已經不保留頁界）
@@ -188,8 +210,8 @@ DEFAULT_REVIEW_MODEL = os.environ.get("DEFAULT_REVIEW_MODEL", "gemini-3.5-flash-
 # 裡，只是不再查詢/顯示，見 CLAUDE_PRICING 上面的說明）。
 ALL_MODELS = {
     **AVAILABLE_MODELS,
-    "claude-haiku-4-5-20251001": {
-        "label": "Claude Haiku 4.5",
+    CLAUDE_MODEL: {
+        "label": "Claude Haiku 5.5",
         "description": (
             "會實際計費（無持續性免費額度），按 token 計費，速度快、成本較低；"
             "適合大量處理。"

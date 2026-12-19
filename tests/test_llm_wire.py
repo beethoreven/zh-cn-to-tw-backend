@@ -62,13 +62,19 @@ body = captured[-1]["body"]
 check("Gemini wire: review keeps responseMimeType=application/json",
       body.get("generationConfig", {}).get("responseMimeType") == "application/json", body.get("generationConfig"))
 
-out = claude_client.refine_text(SCRIPT, model="claude-haiku-4-5-20251001", items=resolve_refine_items(True))
+out = claude_client.refine_text(SCRIPT, model="claude-haiku-5-5", items=resolve_refine_items(True))
 body = captured[-1]["body"]
 check("Claude wire: top-level system carries the rules", isinstance(body.get("system"), str)
       and CONTENT_IS_DATA_RULE in body["system"], body.keys())
 check("Claude wire: messages are exactly one user turn with the script",
       body.get("messages") == [{"role": "user", "content": SCRIPT}], body.get("messages"))
 check("Claude: response parsed", out == "結果", out)
+check("Claude wire: model and effort are sent", body.get("model") == "claude-haiku-5-5"
+      and body.get("output_config") == {"effort": "medium"}, (body.get("model"), body.get("output_config")))
+check("Claude wire: no sampling params or manual thinking budget (400 on Haiku 5.5)",
+      not {"temperature", "top_p", "top_k", "thinking"} & body.keys(), body.keys())
+out = claude_client.refine_text(SCRIPT, items=resolve_refine_items(True))
+check("Claude wire: default model is Haiku 5.5", captured[-1]["body"].get("model") == "claude-haiku-5-5")
 
 server.shutdown()
 ok = harness.summary("llm wire")

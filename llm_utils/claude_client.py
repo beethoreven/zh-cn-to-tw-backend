@@ -16,7 +16,7 @@ from __future__ import annotations
 import anthropic
 
 from configs import config
-from llm_utils.errors import OutputTruncatedError, TransientAPIError
+from llm_utils.errors import OutputTruncatedError, RefusalError, TransientAPIError
 from llm_utils.prompts import ALL_REFINE_ITEMS, build_refine_system_prompt
 from pattern.prompts import PATTERN_ANALYSIS_PROMPT
 from review.prompts import empty_review_response, select_review_prompt
@@ -48,7 +48,7 @@ def _generate(
     """system 是我們的指示，content 是要處理的資料（劇本文字或項目清單），
     兩者分開送，理由見 llm_utils/prompts.py 開頭的說明。"""
     client = _get_client()
-    model_name = model or "claude-haiku-4-5-20251001"
+    model_name = model or config.CLAUDE_MODEL
 
     try:
         response = client.messages.create(
@@ -56,6 +56,7 @@ def _generate(
             max_tokens=config.CLAUDE_MAX_OUTPUT_TOKENS,
             system=system,
             messages=[{"role": "user", "content": content}],
+            output_config={"effort": config.CLAUDE_EFFORT},
         )
     except (anthropic.OverloadedError, anthropic.InternalServerError) as exc:
         # 對方伺服器暫時性的問題（529 overloaded_error 最常見，代表 Claude
@@ -79,6 +80,14 @@ def _generate(
             "超過模型單次回覆的輸出上限，建議調小批次大小"
         )
 
+    if response.stop_reason == "refusal":
+        # 安全分類器拒絕處理這段文字：回覆沒有可用的內容。不能當成空字串
+        # 回傳，那樣這一批的文字會整段變成空白。
+        details = getattr(response, "stop_details", None)
+        category = getattr(details, "category", None) if details else None
+        raise RefusalError(f"{model_name} 拒絕處理這批文字（分類：{category or '未提供'}）")
+
+    # 回覆開頭可能先有思考區塊，只取文字區塊
     return "".join(block.text for block in response.content if block.type == "text").strip()
 
 
