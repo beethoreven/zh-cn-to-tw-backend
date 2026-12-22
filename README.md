@@ -310,7 +310,7 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres python 
 
 ### 版本檢查
 
-- `GET /api/version_check?os=<os>&os_version=<分流>&major=<n>&minor=<n>` — 前端在每個 Stage 開始前打一次，回傳是否要強制更新。`os_version` 是「這包桌面殼屬於哪個分流」，不是使用者的系統版本；只認 `app_versions` 表裡有的 `(os, os_version)` 組合，參數缺漏、格式不對、或組合不在表裡，一律回 `force_update: true`。只比較 major／minor。所以新增分流要先在表裡加一列再發版。
+- `GET /api/version_check?os=<os>&os_version=<分流>&major=<n>&minor=<n>` — 前端在啟動與登入時打一次（3.0 以前的版本是每個 Stage 開始前），回傳是否要強制更新。`os_version` 是「這包桌面殼屬於哪個分流」，不是使用者的系統版本；只認 `app_versions` 表裡有的 `(os, os_version)` 組合，參數缺漏、格式不對、或組合不在表裡，一律回 `force_update: true`。只比較 major／minor。所以新增分流要先在表裡加一列再發版。
 
 ### Stage 1
 
@@ -655,7 +655,7 @@ Apart from `GET /api/health`, `GET /auth/status`, `GET /api/ta-notice`, `GET /ap
 
 ### Version Check
 
-- `GET /api/version_check?os=<os>&os_version=<build>&major=<n>&minor=<n>` — called before each stage starts; returns whether a forced update is needed. `os_version` names which build of the desktop shell this is, not the user's OS version; only `(os, os_version)` pairs present in the `app_versions` table are accepted, and missing or malformed parameters or an unknown pair always return `force_update: true`. Only major/minor are compared. So a new build must get a row in the table before it is released.
+- `GET /api/version_check?os=<os>&os_version=<build>&major=<n>&minor=<n>` — called when the app starts and when the user signs in (up to 3.0, before each stage starts); returns whether a forced update is needed. `os_version` names which build of the desktop shell this is, not the user's OS version; only `(os, os_version)` pairs present in the `app_versions` table are accepted, and missing or malformed parameters or an unknown pair always return `force_update: true`. Only major/minor are compared. So a new build must get a row in the table before it is released.
 
 ### Stage 1
 

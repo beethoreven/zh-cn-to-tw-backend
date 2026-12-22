@@ -299,8 +299,8 @@ _UPDATE_URL = "https://beethoreven.github.io/zh-cn-to-tw-web/"
 
 @app.get("/api/version_check")
 def version_check():
-    """桌面殼在開始 Stage 1/Stage 2 工作前各打一次（見
-    zh-cn-to-tw-mac/zh-cn-to-tw-web README），帶自己的 os/version 查有
+    """前端在啟動與登入時各打一次（3.0 以前的版本是每個 Stage 開始前，見
+    zh-cn-to-tw-web README），帶自己的 os/version 查有
     沒有被強制要求更新。刻意不要求登入——版本號不是敏感資訊，而且不該
     因為 session 剛好過期就連「該不該更新」這個問題都問不到。
 
