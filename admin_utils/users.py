@@ -108,6 +108,7 @@ def create_user(email: str, name: str, role: int, status: str, *, actor_email: s
         conn.commit()
     finally:
         conn.close()
+    whitelist.remember_user(email)
     return get_user(new_id)
 
 
@@ -197,7 +198,7 @@ def update_user(
             # commit 之後：先清的話，commit 之前進來的請求會查到還是啟用
             # 中的舊資料、重新寫回快取。
             #
-            # 只在「active -> deactive」這個轉換上做，不是「只要 status
+            # 刪 session 只在「active -> deactive」這個轉換上做，不是「只要 status
             # 是 deactive 就做」：後者會讓管理員每次編輯一個早就停用的
             # 帳號（改個名字之類）都重跑一次無意義的 DELETE。也不對所有
             # update_user 做——改名字或調角色不該把人踢下線。
@@ -210,13 +211,14 @@ def update_user(
 
             conn.commit()
 
-            if deactivated:
-                # 舊 email 跟新 email 都要清：這次呼叫如果同時改了 email，
-                # 快取是用 email 當鍵的，只清一個會漏掉另一個。
-                whitelist.invalidate_cache(email)
-                whitelist.invalidate_cache(current[0])
-                if revoked:
-                    print(f"[admin] 停用 {email}，已撤銷 {revoked} 個 session", flush=True)
+            # 角色也一樣要立刻清：被降級的管理員在快取過期前仍然是管理員，那幾十秒
+            # 足夠他把自己升回來。舊 email 跟新 email 都要清：這次呼叫如果同時改了
+            # email，快取是用 email 當鍵的，只清一個會漏掉另一個。
+            whitelist.invalidate_cache(email)
+            whitelist.invalidate_cache(current[0])
+            whitelist.remember_user(email)
+            if revoked:
+                print(f"[admin] 停用 {email}，已撤銷 {revoked} 個 session", flush=True)
         return changed
     finally:
         conn.close()

@@ -389,19 +389,19 @@ def run_review(review_id: str, text: str, settings: dict | None = None):
             all_findings.extend(findings)
 
             # 每批完成就存目前為止的建議（會一路寫進 Neon），伺服器中途
-            # 重啟時使用者才救得回已經花錢算出來的部分
-            review_manager.set_partial_findings(review_id, list(all_findings))
-
+            # 重啟時使用者才救得回已經花錢算出來的部分。
+            #
             # source_text 也要跟著每一批一起更新，不能等全部跑完才寫一次：
             # 已經存起來的 partial_findings 裡的 original 引用的是「整理後」
             # 的文字，如果伺服器在這時重啟，finalize_with_partial() 會把這些
             # 建議收尾成正式結果，但 source_text 還停在整理前的原文，
             # apply_selected 的字串比對就會全部落空——使用者勾了、按了套用，
             # 卻什麼都沒變，而且完全不會報錯。
-            if enable_preprocess and any_preprocessed:
-                review_manager.set_preprocessed_source(
-                    review_id, *_rebuild_source(processed_pieces, chunks)
-                )
+            review_manager.set_partial_findings(
+                review_id,
+                list(all_findings),
+                preprocessed=_rebuild_source(processed_pieces, chunks) if any_preprocessed else None,
+            )
 
             # 批次之間固定停一下，降低短時間內連續打太密集撞到 RPM 上限
             # 的機率；最後一批不用等（後面沒有下一次呼叫了），額度已確定

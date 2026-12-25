@@ -40,6 +40,19 @@ _cache: dict[str, tuple[float, dict | None]] = {}
 # 帳號），這次查到的可能是改動之前的資料，不能寫回去
 _generation = 0
 
+# users 表裡有的 email（小寫），啟動時與每小時的背景清理讀一次，管理介面新增或
+# 修改使用者時立刻補上。只用來分辨「認得的人」與「陌生人」，是不是啟用中一律照
+# 資料庫判斷。
+_known_emails: set[str] = set()
+# 任何 Google 帳號都能通過 Google 的驗證走到「查名單」這一步，而每查一次都會叫醒
+# 資料庫（為什麼要在意見 db_utils/app_versions.py 開頭）。所以不認得的 email，全部
+# 加起來每 24 小時最多查這麼多次，用完就直接當成沒有授權。查到的人不算次數。
+# 直接在 Neon 加進來的新使用者，平常第一次登入就查得到；剛好碰上次數用完，最晚
+# 一小時後（下一次背景清理）也會被認得。
+_STRANGER_LOOKUPS_PER_DAY = 20
+_stranger_window_started = 0.0
+_stranger_lookups = 0
+
 
 def normalize_email(email: str) -> str:
     """email 一律去掉前後空白、轉小寫再存或比對。
@@ -86,6 +99,7 @@ def get_user_auth_info(email: str | None) -> dict | None:
     if row is None:
         result = None
     else:
+        remember_user(email)
         status, role_id = row
         # 看固定的角色 id，不看角色名稱：名稱可以在管理介面的「權限管理」
         # 改，把任何一個角色改名成 admin，就會讓那個角色的所有人都變成
@@ -123,6 +137,55 @@ def invalidate_cache(email: str | None) -> None:
     with _cache_lock:
         _generation += 1
         _cache.pop(normalize_email(email), None)
+
+
+def remember_user(email: str) -> None:
+    """這個 email 在 users 表裡，之後登入不當成陌生人。"""
+    with _cache_lock:
+        _known_emails.add(normalize_email(email))
+
+
+def refresh_known_users() -> bool:
+    """把 users 表裡有哪些 email 讀進記憶體，回傳有沒有讀到。跟強制更新門檻一樣，
+    只在本來就會連資料庫的時候呼叫。"""
+    global _known_emails
+    try:
+        conn, cur = get_ready_conn()
+        try:
+            cur.execute("SELECT email FROM users")
+            emails = {normalize_email(row[0]) for row in cur.fetchall()}
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[whitelist] 讀取使用者名單失敗，沿用上一份：{exc}", flush=True)
+        return False
+    with _cache_lock:
+        _known_emails = emails
+    return True
+
+
+def is_permitted_at_login(email: str | None) -> bool:
+    """登入時用的 is_permitted_user：這時候對方還沒有 session，不認得的 email 只有
+    固定的次數可以查資料庫（見 _STRANGER_LOOKUPS_PER_DAY）。"""
+    global _stranger_window_started, _stranger_lookups
+    if not email:
+        return False
+    email = normalize_email(email)
+    with _cache_lock:
+        known = email in _known_emails
+        if not known:
+            now = time.monotonic()
+            if _stranger_lookups == 0 or now - _stranger_window_started >= 86400:
+                _stranger_window_started, _stranger_lookups = now, 0
+            if _stranger_lookups >= _STRANGER_LOOKUPS_PER_DAY:
+                return False
+            _stranger_lookups += 1
+    permitted = is_permitted_user(email)
+    if not known:
+        with _cache_lock:
+            if email in _known_emails and _stranger_lookups > 0:
+                _stranger_lookups -= 1  # 查到了，是認得的人，不算次數
+    return permitted
 
 
 def is_permitted_user(email: str | None) -> bool:

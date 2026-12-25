@@ -65,7 +65,27 @@ class FakeRequest:
         return FakeResponse()
 
 
-auth._google_request = FakeRequest()
+class CountingKeys:
+    """stands in for the download of Google's keys"""
+    def __init__(self, cache_control, status=200):
+        self.calls, self.cache_control, self.status = 0, cache_control, status
+
+    def __call__(self, url, method="GET", **kwargs):
+        self.calls += 1
+        response = FakeResponse()
+        response.status, response.headers = self.status, {"Cache-Control": self.cache_control}
+        return response
+
+
+key_downloads = {}
+for label, source in (("cacheable", CountingKeys("public, max-age=20000, must-revalidate")),
+                      ("not cacheable", CountingKeys("no-store")), ("failed", CountingKeys("max-age=20000", 503))):
+    cached = auth._CachedKeys(source)
+    for _ in range(5):
+        cached("https://example.test/certs", method="GET")
+    key_downloads[label] = source.calls
+
+auth._google_request = keys = CountingKeys("no-store")
 SIGNER = crypt.RSASigner.from_string(PRIVATE_PEM, key_id=KID)
 
 
@@ -149,6 +169,15 @@ check("expired token with correct raw -> rejected",
 check("tampered signature -> rejected",
       auth.verify_google_id_token(make_token(NEW)[:-4] + "AAAA", RAW), None)
 check("empty token -> rejected", auth.verify_google_id_token("", RAW), None)
+
+# Google's keys are downloaded only when needed: this happens before anybody is identified
+check("the keys are downloaded once while Google says they may be cached", key_downloads["cacheable"], 1)
+check("...and every time when it does not", key_downloads["not cacheable"], 5)
+check("a failed download is not cached", key_downloads["failed"], 5)
+downloads_before = keys.calls
+for junk in (None, 123, {"a": 1}, ["x"], "x", "a.b", "a.b.c.d", "a b.c.d", "a." + "b" * 9000 + ".c"):
+    check(f"not shaped like a token ({str(junk)[:12]!r}) -> rejected", auth.verify_google_id_token(junk, RAW), None)
+check("...without downloading anything", keys.calls, downloads_before)
 
 print(f"\n{sum(results)}/{len(results)} passed")
 if __name__ == "__main__":

@@ -33,14 +33,33 @@ def _active_ids() -> list[str]:
 job_store.register_active_source(_active_ids)
 
 
-def _persist(job_id: str, *, force: bool = True) -> None:
+def _finished_ids() -> list[str]:
+    with _lock:
+        return [k for k, v in _jobs.items() if v["status"] in job_store.TERMINAL_STATUSES]
+
+
+def _drop(key: str) -> bool:
+    # 在鎖裡再確認一次沒人剛用過：get_job 也是在同一把鎖裡記下使用時間，
+    # 所以正在操作的那一份不會在讀到之後、寫回去之前被移走
+    with _lock:
+        record = _jobs.get(key)
+        if record is None or record["status"] not in job_store.TERMINAL_STATUSES or job_store.recently_used(key):
+            return False
+        del _jobs[key]
+        return True
+
+
+job_store.register_finished_source(_finished_ids, _drop)
+
+
+def _persist(job_id: str, *, force: bool = True, partial: bool = False) -> None:
     with _lock:
         job = _jobs.get(job_id)
         snapshot = dict(job) if job else None
     if snapshot is None:
         return
     job_store.save(
-        job_id, _KIND, snapshot["status"], snapshot.get("user_email"), snapshot, force=force
+        job_id, _KIND, snapshot["status"], snapshot.get("user_email"), snapshot, force=force, partial=partial
     )
 
 
@@ -68,10 +87,11 @@ def get_job(job_id: str) -> dict | None:
     with _lock:
         job = _jobs.get(job_id)
         if job is not None:
+            job_store.mark_used(job_id)
             return dict(job)
-    # 記憶體裡沒有：這個 process 可能是重啟後才起來的，回頭查資料庫。
-    # 啟動時已經把未完成的工作標成 interrupted，所以這裡撈回來的狀態
-    # 會讓前端知道要跳重試對話窗，而不是永遠停在「執行中」。
+    # 記憶體裡沒有：這個 process 可能是重啟後才起來的，或這份太久沒用、已經移出
+    # 記憶體，回頭查資料庫。沒人在跑的未完成工作會在讀取時標成 interrupted，
+    # 前端才知道要跳重試對話窗，而不是永遠停在「執行中」。
     return job_store.load(job_id)
 
 
@@ -108,7 +128,7 @@ def set_partial_result(job_id: str, text: str):
         if job is None:
             return
         job["partial_text"] = text
-    _persist(job_id)
+    _persist(job_id, partial=True)
 
 
 def set_result(job_id: str, text: str):
@@ -126,13 +146,15 @@ def set_result(job_id: str, text: str):
 def set_fields(job_id: str, **fields):
     """給 Stage 2「套用範本修改」用：在套用結果的 job 上多存報告、分析
     報告要用的命中清單等欄位。payload 是整份 JSON 存進 Neon，多出來的
-    欄位會跟著持久化，不需要改資料表。"""
+    欄位會跟著持久化，不需要改資料表。
+
+    這裡只改記憶體，不寫資料庫：每次寫都是整包，而呼叫端接著一定會 set_result
+    （或失敗時 set_error），那一次會連同這些欄位一起寫進去。"""
     with _lock:
         job = _jobs.get(job_id)
         if job is None:
             return
         job.update(fields)
-    _persist(job_id)
 
 
 def set_error(job_id: str, error: str):

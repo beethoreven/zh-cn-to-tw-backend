@@ -29,14 +29,33 @@ def _active_ids() -> list[str]:
 job_store.register_active_source(_active_ids)
 
 
-def _persist(review_id: str, *, force: bool = True) -> None:
+def _finished_ids() -> list[str]:
+    with _lock:
+        return [k for k, v in _reviews.items() if v["status"] in job_store.TERMINAL_STATUSES]
+
+
+def _drop(key: str) -> bool:
+    # 在鎖裡再確認一次沒人剛用過：get_review 也是在同一把鎖裡記下使用時間，
+    # 所以正在操作的那一份不會在讀到之後、寫回去之前被移走
+    with _lock:
+        record = _reviews.get(key)
+        if record is None or record["status"] not in job_store.TERMINAL_STATUSES or job_store.recently_used(key):
+            return False
+        del _reviews[key]
+        return True
+
+
+job_store.register_finished_source(_finished_ids, _drop)
+
+
+def _persist(review_id: str, *, force: bool = True, partial: bool = False) -> None:
     with _lock:
         review = _reviews.get(review_id)
         snapshot = dict(review) if review else None
     if snapshot is None:
         return
     job_store.save(
-        review_id, _KIND, snapshot["status"], snapshot.get("user_email"), snapshot, force=force
+        review_id, _KIND, snapshot["status"], snapshot.get("user_email"), snapshot, force=force, partial=partial
     )
 
 
@@ -83,14 +102,17 @@ def get_review(review_id: str) -> dict | None:
     with _lock:
         review = _reviews.get(review_id)
         if review is not None:
+            job_store.mark_used(review_id)
             return dict(review)
-    # 記憶體裡沒有：可能是重啟後的新 process，回頭查資料庫（啟動時已經
-    # 把未完成的標成 interrupted，前端才知道要跳重試對話窗）
+    # 記憶體裡沒有：可能是重啟後的新 process，或太久沒用、已經移出記憶體，回頭
+    # 查資料庫（沒人在跑的未完成工作會在讀取時標成 interrupted，前端才知道要
+    # 跳重試對話窗）
     return job_store.load(review_id)
 
 
 def _rehydrate(review_id: str) -> None:
-    """記憶體裡沒有這個 review 時，從 DB 撈回來放進記憶體。
+    """記憶體裡沒有這個 review 時（process 重啟過，或太久沒用已經移出記憶體），
+    從 DB 撈回來放進記憶體。
 
     給「校對做完之後才發生的寫入」用（套用勾選、記錄被拒絕的建議）。
     這類寫入跟校對本身可能隔很久——使用者要先把幾百筆建議看完、勾完——
@@ -103,12 +125,14 @@ def _rehydrate(review_id: str) -> None:
     DB 查詢刻意放在 _lock 外面，不要握著鎖等網路。"""
     with _lock:
         if review_id in _reviews:
+            job_store.mark_used(review_id)
             return
     loaded = job_store.load(review_id)
     if loaded is None:
         return
     with _lock:
         _reviews.setdefault(review_id, loaded)
+        job_store.mark_used(review_id)
 
 
 def append_log(review_id: str, message: str, level: str = "info"):
@@ -131,15 +155,23 @@ def set_status(review_id: str, status: str):
     _persist(review_id)
 
 
-def set_partial_findings(review_id: str, findings: list[dict]):
+def set_partial_findings(
+    review_id: str, findings: list[dict], preprocessed: tuple[str, list[tuple[int, int]]] | None = None
+):
     """每批校對完就呼叫。中斷時使用者才救得回已經花錢算出來的建議
-    （比照 job_manager.set_partial_result）。"""
+    （比照 job_manager.set_partial_result）。
+
+    preprocessed：有開前置處理時，連同「整理到這一批為止的文字與 chunk_offsets」
+    一起存（見 set_preprocessed_source）。一定要跟建議在同一次寫入：建議引用的是
+    整理後的文字，分成兩次寫，中斷剛好落在中間時兩邊會對不上，套用就全部落空。"""
     with _lock:
         review = _reviews.get(review_id)
         if review is None:
             return
         review["partial_findings"] = findings
-    _persist(review_id)
+        if preprocessed is not None:
+            review["source_text"], review["chunk_offsets"] = preprocessed
+    _persist(review_id, partial=True)
 
 
 def set_chunk_offsets(review_id: str, chunk_offsets: list[tuple[int, int]]):

@@ -86,6 +86,12 @@ def _is_well_formed(token: str | None) -> bool:
     return hmac.compare_digest(token[64:], _sign(token[:64]))
 
 
+def looks_valid(token: str | None) -> bool:
+    """不連資料庫就能判斷的部分：簽章是我們簽的，而且還沒查到它已經失效。給請求
+    限流分辨「登入過的人」用，不能拿來當成授權。"""
+    return _is_well_formed(token) and hash_token(token) not in _dead_tokens
+
+
 def hash_token(token: str) -> str:
     """資料庫裡存、查的都是這個值，不是 token 原文。"""
     return hashlib.sha256(token.encode("ascii")).hexdigest()
@@ -93,6 +99,12 @@ def hash_token(token: str) -> str:
 
 _touch_lock = threading.Lock()
 _last_touched: dict[str, float] = {}
+
+# 查過資料庫、確定已經失效的 token（存雜湊）。登出、逾期或被撤銷的 token 簽章仍然
+# 是對的，只看簽章的話，每次送來都會再連一次資料庫；而失效的 token 不會再變回
+# 有效，記住就不用再查。只有我們簽過的 token 進得來，所以數量不會超過發出去的
+# session 數，不需要另外設上限。
+_dead_tokens: set[str] = set()
 
 
 def _now_iso() -> str:
@@ -128,6 +140,8 @@ def resolve_session(token: str | None) -> str | None:
         return None
 
     token_hash = hash_token(token)
+    if token_hash in _dead_tokens:
+        return None
     conn, cur = get_ready_conn()
     try:
         cur.execute(
@@ -136,6 +150,7 @@ def resolve_session(token: str | None) -> str | None:
         )
         row = cur.fetchone()
         if row is None:
+            _dead_tokens.add(token_hash)
             return None
 
         email, created_at, last_seen_at = row
@@ -145,6 +160,7 @@ def resolve_session(token: str | None) -> str | None:
         if idle_days > SESSION_IDLE_DAYS or age_days > SESSION_MAX_DAYS:
             cur.execute(sql("DELETE FROM login_sessions WHERE token_hash = ?"), (token_hash,))
             conn.commit()
+            _dead_tokens.add(token_hash)
             return None
 
         _maybe_touch(cur, conn, token_hash)
@@ -238,11 +254,14 @@ def delete_session(token: str | None) -> None:
     if not _is_well_formed(token):
         return
     token_hash = hash_token(token)
+    if token_hash in _dead_tokens:
+        return
     conn, cur = get_ready_conn()
     try:
         cur.execute(sql("DELETE FROM login_sessions WHERE token_hash = ?"), (token_hash,))
         conn.commit()
     finally:
         conn.close()
+    _dead_tokens.add(token_hash)
     with _touch_lock:
         _last_touched.pop(token_hash, None)

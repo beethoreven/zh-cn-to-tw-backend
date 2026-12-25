@@ -5,8 +5,8 @@ Google 登入驗證層。
 是使用者自己用 Google 帳號登入後,瀏覽器拿到的一段身分證明(JWT)。
 
 驗證的三件事:
-1. 這個 token 真的是 Google 簽發的(用 Google 的公開金鑰驗證簽章,
-   google-auth 這個套件會自動處理金鑰快取/輪替,不用自己管)
+1. 這個 token 真的是 Google 簽發的(用 Google 的公開金鑰驗證簽章;
+   金鑰每次由 google-auth 下載,快取在這裡做,見 _CachedKeys)
 2. 沒有過期
 3. audience 對得上我們自己的 OAuth Client ID(不是別人專案的登入憑證)
 
@@ -24,13 +24,47 @@ import base64
 import hashlib
 import hmac
 import re
+import threading
+import time
 
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
 
 from configs import config
 
-_google_request = google_requests.Request()
+
+class _CachedKeys:
+    """下載 Google 簽章公鑰的那個請求,照 Google 回應的 Cache-Control 快取。
+
+    google-auth 每驗證一個 token 就重新下載一次,而驗證發生在知道對方是誰之前:
+    不快取的話,任何人送一個樣子像的假 token,就能讓後端對外連線一次。"""
+
+    _MAX_SECONDS = 6 * 3600
+
+    def __init__(self, request):
+        self._request = request
+        self._lock = threading.Lock()
+        self._cached: dict[str, tuple[float, object]] = {}
+
+    def __call__(self, url, method="GET", **kwargs):
+        with self._lock:
+            expires, response = self._cached.get(url, (0.0, None))
+        if response is not None and time.monotonic() < expires:
+            return response
+        response = self._request(url, method=method, **kwargs)
+        max_age = re.search(r"max-age=(\d+)", response.headers.get("Cache-Control") or "")
+        if response.status == 200 and max_age:
+            seconds = min(int(max_age.group(1)), self._MAX_SECONDS)
+            with self._lock:
+                self._cached[url] = (time.monotonic() + seconds, response)
+        return response
+
+
+_google_request = _CachedKeys(google_requests.Request())
+
+# ID Token 是 JWT:三段 base64url,一兩 KB。樣子不對的不必拿去驗證
+_ID_TOKEN = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_MAX_ID_TOKEN_LENGTH = 8192
 
 # 舊版桌面殼送進登入網址的 nonce:16 bytes 亂數的十六進位(32 個字元)。殼
 # 沒有留下這個值,登入時也不會送來,所以這種 token 一律不收。這裡留著格式
@@ -89,7 +123,7 @@ def verify_google_id_token(token: str | None, raw_nonce=None):
     舊版桌面殼的 token(Google 那邊驗證都過,只是沒有原值)拋 OutdatedClient,
     讓呼叫端回一句請使用者更新。
     """
-    if not token:
+    if not isinstance(token, str) or len(token) > _MAX_ID_TOKEN_LENGTH or not _ID_TOKEN.fullmatch(token):
         return None
 
     try:

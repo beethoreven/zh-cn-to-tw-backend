@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import threading
 import time
@@ -19,7 +20,8 @@ from auth_utils import auth, sessions, whitelist
 from configs import config
 from db_utils import app_versions, job_store
 from jobs import job_manager
-from output_utils.docx_export import docx_file_to_text, text_to_docx_bytes
+from output_utils.docx_export import text_to_docx_bytes
+from output_utils.docx_upload import read_docx_upload
 from pattern import analysis_manager as pattern_analysis_manager
 from pattern import engine as pattern_engine
 from pattern import report as pattern_report
@@ -27,6 +29,8 @@ from pattern import template as pattern_template
 from pattern.analyzer import run_analysis as run_pattern_analysis
 from pipeline.orchestrator import run_refine_only_pipeline
 from request_limits import limits as request_limits
+from request_limits import traffic
+from request_limits.memory_budget import Busy, reserve, text_mb
 from review import review_manager
 from review.reviewer import run_review
 from usage import claude_quota
@@ -36,6 +40,7 @@ from usage.usage_log import (
     get_today_usage,
     get_total_token_usage,
 )
+from validators.text_size import check_text_size
 
 app = Flask(__name__)
 # 回應的 JSON 直接用 UTF-8，不要把每個中文字轉成 \uXXXX（大一倍）。前端每
@@ -70,6 +75,8 @@ app.json.ensure_ascii = False
 # 前端檔名，預設不在瀏覽器允許 JS 讀取的安全清單裡，要明確曝露出來，
 # 前端才能在改用 fetch + blob 下載（而不是直接 <a href> 導覽，因為
 # 那樣沒辦法附加 Authorization header）時，還原出正確的下載檔名。
+# max_age：瀏覽器在這段時間內重複利用同一個網址的預檢結果。輪詢進度每 5 秒一次，
+# 不設的話每次都要先多送一個預檢請求。
 CORS(
     app,
     origins=[
@@ -81,11 +88,12 @@ CORS(
     ],
     allow_headers=["Content-Type", "Authorization"],
     expose_headers=["Content-Disposition"],
+    max_age=600,
 )
 
 # 請求大小與頻率的上限，理由與門檻見 request_limits/limits.py 與
 # configs/config.py。這裡列的是 view 函式名稱（Flask 的 endpoint），新增會
-# 呼叫 LLM 的路由或收檔案的路由時要加進來。
+# 呼叫 LLM 的路由、收檔案的路由、或 JSON 會超過 1 MB 的路由時要加進來。
 request_limits.install(
     app,
     llm_endpoints={
@@ -95,47 +103,65 @@ request_limits.install(
         "rerun_review",
     },
     upload_endpoints={"create_direct_job"},
+    json_limits={
+        # 不用登入就能呼叫，內容只有一個 Google 憑證，一兩 KB
+        "auth_login": 64 * 1024,
+        "create_job_from_ocr_text": config.MAX_JSON_BODY_MB * 1024 * 1024,
+        # 個人範本最多 50 萬字
+        "apply_pattern": 4 * 1024 * 1024,
+    },
+    default_json_limit=1024 * 1024,
+    looks_signed_in=sessions.looks_valid,
 )
 
 
-# 啟動後至少掃這麼久，才允許因為「不是自己的未完成工作已經沒了」而停掉：
-# 部署交接時舊實例可能還會收到幾個請求、建立新工作，太早停會漏掉它們。
-_STALE_SWEEP_MIN_SECONDS = 600
+@app.errorhandler(Busy)
+def _handle_busy(exc):
+    return jsonify({"error": str(exc)}), 503
+
+
+# waitress（見檔案最後）的設定。
+#
+# threads：同時處理的請求數。Stage 1/3 的 LLM 呼叫在背景執行緒跑，請求本身都很短，
+# 16 個綽綽有餘；資料庫連線另外有號誌限流（見 db_utils/connection.py），這裡開多也
+# 不會壓垮資料庫。
+#
+# max_request_body_size：waitress 會把整個請求收完才交給 Flask，它自己的預設上限是
+# 1 GB。不設的話，超過上面那些上限的請求也要先整份收完、寫進暫存檔，才輪得到這裡
+# 拒絕。多留 1 MB 給表單的欄位與分隔線。
+SERVER_OPTIONS = {"threads": 16, "max_request_body_size": (config.MAX_UPLOAD_MB + 1) * 1024 * 1024}
 
 
 def _startup_recover_jobs() -> None:
-    """兩條背景執行緒，詳見 db_utils/job_store.py 模組說明第 3 點：
+    """兩條背景執行緒：
 
-    1. 心跳＋中斷標記：自己記憶體裡還在跑的工作定期更新心跳；啟動後的
-       一段時間內，把不是自己的、而且已經沒有心跳的 pending/running 標成
-       interrupted。不標記的話，前端會永遠看到「執行中」而不會跳出重試
-       對話窗，變成無聲卡死。原本是「啟動時把 pending/running 全部標成
-       interrupted」，部署時新舊實例重疊就會誤標還在跑的工作，最後讓它
-       永遠停在 running。
-    2. 每小時清一次過期的工作紀錄、閒置 session 與超過保留期的管理操作紀錄。
+    1. 心跳：自己記憶體裡還在跑的工作定期更新心跳（詳見 db_utils/job_store.py
+       模組說明第 3 點），順便把太久沒用到的已完成工作移出記憶體（第 4 點）。
+       沒有工作在跑時不連資料庫。
+    2. 啟動時與每小時一次：把強制更新門檻與使用者名單讀進記憶體，讓不用登入的
+       端點不必自己連資料庫；再清掉過期的工作紀錄、閒置 session 與超過保留期的
+       管理操作紀錄。集中在同一個時間做，資料庫只會被叫醒一次。
 
     都在背景執行緒做：要連 Neon（冷啟動可能近 10 秒），不能擋住 web
     server 開始接受連線。"""
-    def heartbeat_and_sweep():
-        started = time.time()
-        sweeping = True
+    def heartbeat():
         while True:
             try:
-                own = job_store.local_active_ids()
-                job_store.touch_active(own)
-                if sweeping:
-                    marked, remaining = job_store.mark_stale_as_interrupted(own)
-                    if marked:
-                        print(f"[startup] 已將 {marked} 筆沒有心跳的未完成工作標記為中斷", flush=True)
-                    if remaining == 0 and time.time() - started >= _STALE_SWEEP_MIN_SECONDS:
-                        sweeping = False
+                job_store.touch_active(job_store.local_active_ids())
+                job_store.trim_memory()
             except Exception as exc:  # noqa: BLE001
                 # 整條迴圈是同一個執行緒，拋一次例外就再也不會有心跳
                 print(f"[heartbeat] 失敗，下一輪再試：{exc}", flush=True)
             time.sleep(job_store.HEARTBEAT_INTERVAL)
 
-    def cleanup():
+    def hourly():
         while True:
+            # 讀不到就多試幾次，不要等到下一個小時：剛啟動時資料庫可能還在醒來，
+            # 這段期間版本檢查只能當成沒有門檻
+            for _ in range(5):
+                if app_versions.refresh() and whitelist.refresh_known_users():
+                    break
+                time.sleep(10)
             removed = job_store.delete_expired()
             if removed:
                 print(f"[cleanup] 已清除 {removed} 筆超過保留期的工作紀錄", flush=True)
@@ -156,8 +182,8 @@ def _startup_recover_jobs() -> None:
                 print(f"[cleanup] 管理操作紀錄清理失敗，下一輪再試：{exc}", flush=True)
             time.sleep(3600)
 
-    threading.Thread(target=heartbeat_and_sweep, daemon=True).start()
-    threading.Thread(target=cleanup, daemon=True).start()
+    threading.Thread(target=heartbeat, daemon=True).start()
+    threading.Thread(target=hourly, daemon=True).start()
 
 
 _startup_recover_jobs()
@@ -186,6 +212,8 @@ def require_auth(view_func):
 
     前端會對應把整頁鎖住，但那只是給使用者看的——真正擋掉未授權存取
     的是這裡，就算有人用 devtools 把前端的 disabled 拔掉，這一層一樣會擋。
+
+    確認是誰之後，再看這個人自己的額度還夠不夠（request_limits.check_user）。
     """
 
     @wraps(view_func)
@@ -195,9 +223,37 @@ def require_auth(view_func):
         if email is None or not whitelist.is_permitted_user(email):
             return jsonify({"error": "未登入或此帳號未獲授權"}), 401
         request.user_email = email
+        over_limit = request_limits.check_user(email)
+        if over_limit is not None:
+            return over_limit
         return view_func(*args, **kwargs)
 
     return wrapper
+
+
+def limits_new_work(*, background: bool):
+    """裝飾器，掛在 require_auth 底下，用在會新增一筆工作紀錄的路由上：這個人今天的
+    傳輸量（見 request_limits/traffic.py），或 24 小時內的份數、佔用的空間、同時在跑
+    的份數（見 db_utils/job_store.py 的 new_work_problem）到上限時回 429。background
+    是這個路由會不會開一份在背景跑的工作。"""
+
+    def decorator(view_func):
+        @wraps(view_func)
+        def wrapper(*args, **kwargs):
+            if traffic.over_limit(request.user_email):
+                problem = (
+                    f"你今天的傳輸量已達上限（{config.USER_DAILY_TRAFFIC_MB} MB），明天才能再開始新的處理。"
+                    "正在跑的會跑完，做好的結果仍然可以下載"
+                )
+            else:
+                problem = job_store.new_work_problem(request.user_email, background=background)
+            if problem:
+                return jsonify({"error": problem}), 429
+            return view_func(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
 
 
 # 管理 API 的動作代碼，寫進管理操作紀錄。沒列在這裡的（讀取類）在
@@ -250,6 +306,8 @@ def require_admin(view_func):
             )
             return jsonify({"error": "未登入或此帳號未獲管理員授權"}), 401
         request.user_email = email
+        # 剛在 Neon 改完強制更新門檻的人，打開一次管理介面就能讓它生效
+        app_versions.refresh_if_stale()
         return view_func(*args, **kwargs)
 
     return wrapper
@@ -318,8 +376,10 @@ def version_check():
     狀態碼，非 200 會被當成查詢失敗而放行。
 
     只有「讀不到門檻」時不擋：資料庫暫時有問題不該變成擋住使用者工作的
-    理由（讀取失敗沿用上一份快取，從來沒讀成功過才會走到這裡），表整張
+    理由（讀取失敗沿用上一份，從來沒讀成功過才會走到這裡），表整張
     是空的也視為還沒設定門檻。
+
+    門檻只從記憶體讀，這支不會連資料庫（理由見 db_utils/app_versions.py）。
     """
     os_name = request.args.get("os", "").strip().lower()
     os_version = request.args.get("os_version", "").strip()
@@ -402,7 +462,7 @@ def auth_login():
     # whitelist.normalize_email）
     email = whitelist.normalize_email(email)
 
-    if not whitelist.is_permitted_user(email):
+    if not whitelist.is_permitted_at_login(email):
         return jsonify({"error": "此帳號尚未獲得授權", "email": email}), 403
 
     token = sessions.create_session(email)
@@ -714,8 +774,15 @@ def _validate_project_and_model(project_id: int, model: str) -> None:
         raise ValueError("個人專案不能使用 Claude Model")
 
 
-MAX_LAYOUT_LINES = 200_000
+# 兩千頁、每頁三十行是六萬行。接行的運算量跟單頁行數的平方成正比，所以單頁另外有
+# 上限（A4 密密麻麻也不到一百行）
+MAX_LAYOUT_LINES = 60_000
+MAX_LAYOUT_LINES_PER_PAGE = 1_000
 MAX_LAYOUT_LINE_CHARS = 5_000
+# 解析整本書的 JSON 之前先數括號與引號：每個空陣列、空物件、短字串都要幾十 bytes
+# 的記憶體，數量不限的話，16 MB 的請求解析後會變成幾百 MB
+_MAX_OCR_JSON_CONTAINERS = 500_000
+_MAX_OCR_JSON_QUOTES = 4_000_000
 _LAYOUT_NUMBERS = ("left", "right", "y", "height")
 _LAYOUT_OPTIONAL_NUMBERS = ("ink_left", "ink_right")
 
@@ -724,7 +791,29 @@ def _layout_number(value, what: str) -> float:
     # bool 是 int 的子類別，要先排除；NaN/Infinity 會讓後面的中位數、比較全部失準
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value in (float("inf"), float("-inf")):
         raise ValueError(f"layout 格式錯誤：{what} 不是數字")
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:
+        raise ValueError(f"layout 格式錯誤：{what} 太大") from None
+
+
+def _load_ocr_json() -> dict:
+    """讀 Stage 1 的請求內容，不是合法的 JSON 物件就當成空的（呼叫端會回缺少
+    pages）。"""
+    raw = request.get_data(cache=False)
+    if raw.count(b"[") + raw.count(b"{") > _MAX_OCR_JSON_CONTAINERS or raw.count(b'"') > _MAX_OCR_JSON_QUOTES:
+        raise ValueError("內容太複雜，請把 PDF 分成幾份處理")
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _clean_file_name(raw) -> str | None:
+    """用戶端送來的原始檔名。它會跟著每一次 LLM 呼叫寫進用量紀錄（永久保留），
+    所以只收字串、而且限制長度；一般作業系統的檔名本來就不超過 255 個字。"""
+    return raw[:255] if isinstance(raw, str) else None
 
 
 def _parse_layout(raw, pages: list[str]) -> list[dict]:
@@ -751,8 +840,8 @@ def _parse_layout(raw, pages: list[str]) -> list[dict]:
             "lines": [],
         }
         total += len(page["lines"])
-        if total > MAX_LAYOUT_LINES:
-            raise ValueError(f"layout 太大：超過 {MAX_LAYOUT_LINES} 行")
+        if total > MAX_LAYOUT_LINES or len(page["lines"]) > MAX_LAYOUT_LINES_PER_PAGE:
+            raise ValueError(f"內容太多（第 {index} 頁），請把 PDF 分成幾份處理")
         for line in page["lines"]:
             if not isinstance(line, dict) or not isinstance(line.get("text"), str) or len(line["text"]) > MAX_LAYOUT_LINE_CHARS:
                 raise ValueError(f"layout 格式錯誤：第 {index} 頁的行")
@@ -767,8 +856,41 @@ def _parse_layout(raw, pages: list[str]) -> list[dict]:
     return out
 
 
+def _start_layout_job(data: dict, pages: list[str], layout: list[dict], memory):
+    """依版面接行：檢查設定、建立工作，在背景執行緒做完。memory 是請求已經佔住的記憶體
+    額度，縮成接行需要的量之後交給背景執行緒，做完才還：排隊中的版面資料一樣佔記憶體。"""
+    try:
+        settings = {
+            "layout": layout,
+            "file_name": _clean_file_name(data.get("file_name")),
+            "user_email": request.user_email,
+            "project": _require_project_id(data.get("project")),
+        }
+        _require_open_project(settings["project"])
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    job_id = job_manager.create_job(original_filename=settings["file_name"], user_email=request.user_email)
+
+    # 版面資料本身加上接行的過程，實測每行 2.4 KB
+    held = memory.split(sum(len(page["lines"]) for page in layout) * 2.6 / 1e3)
+
+    def run():
+        try:
+            run_refine_only_pipeline(job_id, pages, len(pages), settings)
+        finally:
+            held.release()
+
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except BaseException:
+        held.release()
+        raise
+    return jsonify({"job_id": job_id}), 202
+
+
 @app.post("/api/jobs/from-ocr-text")
 @require_auth
+@limits_new_work(background=True)
 def create_job_from_ocr_text():
     """Stage 1 唯一的入口：PDF 已經在使用者本機做完 OCR（11+ 走
     zh-cn-to-tw-ocr-service，10.15 走 App 內嵌的 Tesseract），這裡只接手
@@ -778,27 +900,22 @@ def create_job_from_ocr_text():
     有帶 layout（每一行在頁面上的位置）就依版面用程式接行，完全不呼叫 LLM（見
     pipeline/layout_join.py）；沒帶的是還不會送版面的舊版 App，照舊走 OpenCC
     簡轉繁＋選配的 LLM 前置處理。"""
-    data = request.get_json(silent=True) or {}
-    pages = data.get("pages")
-    if not isinstance(pages, list) or not pages or not all(isinstance(p, str) for p in pages):
-        return jsonify({"error": "缺少或格式錯誤的 pages（應為文字陣列）"}), 400
-
-    if data.get("layout") is not None:
+    # 解析時要用的記憶體：一般的內容是請求大小的 6 倍，刻意塞滿小物件的最多 23 倍
+    size_mb = (request.content_length or config.MAX_JSON_BODY_MB * 1024 * 1024) / 1e6
+    with reserve(size_mb * 23) as memory:
+        layout = None
         try:
-            settings = {
-                "layout": _parse_layout(data.get("layout"), pages),
-                "file_name": data.get("file_name"),
-                "user_email": request.user_email,
-                "project": _require_project_id(data.get("project")),
-            }
-            _require_open_project(settings["project"])
+            data = _load_ocr_json()
+            pages = data.get("pages")
+            if not isinstance(pages, list) or not pages or not all(isinstance(p, str) for p in pages):
+                return jsonify({"error": "缺少或格式錯誤的 pages（應為文字陣列）"}), 400
+            check_text_size("\n".join(pages))
+            if data.get("layout") is not None:
+                layout = _parse_layout(data.pop("layout"), pages)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-        job_id = job_manager.create_job(original_filename=settings["file_name"], user_email=request.user_email)
-        threading.Thread(
-            target=run_refine_only_pipeline, args=(job_id, pages, len(pages), settings), daemon=True
-        ).start()
-        return jsonify({"job_id": job_id}), 202
+        if layout is not None:
+            return _start_layout_job(data, pages, layout, memory)
 
     try:
         settings = {
@@ -811,7 +928,7 @@ def create_job_from_ocr_text():
                 config.MAX_RETRY_MAX,
                 "max_retry",
             ),
-            "file_name": data.get("file_name"),
+            "file_name": _clean_file_name(data.get("file_name")),
             "user_email": request.user_email,
             "project": _require_project_id(data.get("project")),
             **_parse_refine_switches(data),
@@ -841,6 +958,7 @@ def create_job_from_ocr_text():
 
 @app.post("/api/jobs/direct-upload")
 @require_auth
+@limits_new_work(background=False)
 def create_direct_job():
     """直接上傳已經是繁體的 .docx/.txt，跳過 Stage 1，產生一個
     「已完成」的 job，讓 Stage 2 可以照平常的流程去校對。"""
@@ -848,27 +966,33 @@ def create_direct_job():
         return jsonify({"error": "缺少檔案，請用 file 欄位上傳"}), 400
 
     file = request.files["file"]
-    filename_lower = file.filename.lower()
+    file_name = _clean_file_name(file.filename) or ""
+    filename_lower = file_name.lower()
 
     hidden_text_chars = 0
     try:
         if filename_lower.endswith(".txt"):
-            text = file.read().decode("utf-8")
+            # 讀進來之前先看大小：UTF-8 一個字最多 4 bytes，超過這個數一定太長
+            raw = file.read(config.MAX_TEXT_CHARS * 4 + 1)
+            if len(raw) > config.MAX_TEXT_CHARS * 4:
+                raise ValueError(f"內容太長（上限 {config.MAX_TEXT_CHARS:,} 字），請分成幾份處理")
+            text = raw.decode("utf-8")
         elif filename_lower.endswith(".docx"):
             # Word 裡設成隱藏的文字會略過（理由見 docx_file_to_text），字數
             # 回給前端提示使用者；舊版前端不認得這個欄位，會直接忽略
-            text, hidden_text_chars = docx_file_to_text(file)
+            text, hidden_text_chars = read_docx_upload(file)
         else:
             return jsonify({"error": "只接受 .docx 或 .txt 檔案"}), 400
+        check_text_size(text)
     except UnicodeDecodeError:
         return jsonify({"error": ".txt 檔案不是 UTF-8 編碼，請另存成 UTF-8 後再上傳"}), 400
-    except Exception as exc:  # noqa: BLE001
-        return jsonify({"error": f"讀取檔案內容失敗：{exc}"}), 400
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     if hidden_text_chars:
         print(f"[direct-upload] 略過 Word 檔裡 {hidden_text_chars} 個字的隱藏文字", flush=True)
 
-    job_id = job_manager.create_job(original_filename=file.filename, user_email=request.user_email)
+    job_id = job_manager.create_job(original_filename=file_name, user_email=request.user_email)
     job_manager.set_result(job_id, text)
 
     return jsonify({"job_id": job_id, "hidden_text_chars": hidden_text_chars}), 202
@@ -971,7 +1095,8 @@ def _download_basename(original_filename: str | None, fallback: str) -> str:
 
 def _send_text_as(text: str, fmt: str, basename: str):
     if fmt == "docx":
-        docx_bytes = text_to_docx_bytes(text)
+        with reserve(text_mb(text)):
+            docx_bytes = text_to_docx_bytes(text)
         buffer = io.BytesIO(docx_bytes)
         return send_file(
             buffer,
@@ -1059,6 +1184,7 @@ def get_pattern_template():
 
 @app.post("/api/jobs/<job_id>/pattern")
 @require_auth
+@limits_new_work(background=False)
 def apply_pattern(job_id):
     """對一個已經有結果的 job（Stage 1 的結果或直接上傳的檔案）套用範本。
 
@@ -1081,25 +1207,30 @@ def apply_pattern(job_id):
     parsed = pattern_template.parse_template(template_text)
     if not parsed.ok:
         return jsonify(
-            {"error": "範本格式有問題", "details": pattern_template.format_issues(parsed.errors)}
+            # 整份檔案都不是範本時每一行都是錯誤，列前面幾筆就夠
+            {"error": "範本格式有問題", "details": pattern_template.format_issues(parsed.errors[:100])}
         ), 400
     compiled = pattern_template.compile_rules(parsed.rules)
+    template_label = ("個人範本" if custom_template is not None else "預設範本") + f"（{len(parsed.rules)} 條規則）"
 
     try:
-        result = pattern_engine.run(job["result_text"], compiled)
+        with reserve(text_mb(job["result_text"]) + pattern_engine.punct_mb(job["result_text"])):
+            result = pattern_engine.run(job["result_text"], compiled)
+            report_text = pattern_report.build_report(
+                result,
+                file_name=job.get("original_filename"),
+                template_label=template_label,
+                rule_order=[rule.source for rule in parsed.rules],
+                targets=compiled.targets,
+            )
+            word_hits = pattern_report.word_hits_for_analysis(result)
+    except pattern_engine.TooMuchWork as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Busy:
+        raise
     except RuntimeError as exc:
         # engine 自我驗證沒過：寧可整個失敗，也不要回傳可能少了字的結果
         return jsonify({"error": str(exc)}), 500
-
-    template_label = ("個人範本" if custom_template is not None else "預設範本") + f"（{len(parsed.rules)} 條規則）"
-    report_text = pattern_report.build_report(
-        result,
-        file_name=job.get("original_filename"),
-        template_label=template_label,
-        rule_order=[rule.source for rule in parsed.rules],
-        targets=compiled.targets,
-    )
-    word_hits = pattern_report.word_hits_for_analysis(result)
     summary = {
         "template_label": template_label,
         "rules_total": len(parsed.rules),
@@ -1128,7 +1259,7 @@ def apply_pattern(job_id):
         {
             "job_id": new_job_id,
             "summary": summary,
-            "warnings": pattern_template.format_issues(parsed.warnings),
+            "warnings": pattern_template.format_issues(parsed.warnings[:100]),
         }
     )
 
@@ -1163,6 +1294,7 @@ def _get_owned_pattern_analysis(analysis_id: str):
 
 @app.post("/api/jobs/<job_id>/pattern-analysis")
 @require_auth
+@limits_new_work(background=True)
 def start_pattern_analysis(job_id):
     """對套用範本的結果跑分析報告（LLM）。跟套用分開成兩支，是為了讓
     分析被中斷、或使用者想換 model 時可以單獨重跑，不必重新套用。"""
@@ -1269,6 +1401,11 @@ def _parse_review_model(raw_value):
     return raw_value
 
 
+def _check_review_size(text: str) -> None:
+    if len(text) > config.MAX_REVIEW_CHARS:
+        raise ValueError(f"一次最多校對 {config.MAX_REVIEW_CHARS:,} 字（這份有 {len(text):,} 字），請分成幾份再校對")
+
+
 def _parse_review_settings(form):
     model = _parse_review_model(form.get("model"))
     project = _require_project_id(form.get("project"))
@@ -1329,6 +1466,7 @@ def _launch_review(
 
 @app.post("/api/jobs/<job_id>/review")
 @require_auth
+@limits_new_work(background=True)
 def start_review(job_id):
     job, err = _get_owned_job(job_id)
     if err:
@@ -1337,6 +1475,7 @@ def start_review(job_id):
         return jsonify({"error": "這個 job 還沒有繁化結果，無法校對"}), 409
 
     try:
+        _check_review_size(job["result_text"])
         settings = _parse_review_settings(request.form)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -1356,6 +1495,7 @@ def start_review(job_id):
 
 @app.post("/api/reviews/<review_id>/rerun")
 @require_auth
+@limits_new_work(background=True)
 def rerun_review(review_id):
     """對這次 review 套用勾選建議後的文字，重新再校對一輪（手動觸發，
     不做自動無限遞迴，避免無預警燒額度）。"""
@@ -1367,6 +1507,7 @@ def rerun_review(review_id):
     exclude_fingerprints = review_manager.get_combined_exclude_fingerprints(review_id)
 
     try:
+        _check_review_size(text)
         settings = _parse_review_settings(request.form)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -1777,10 +1918,6 @@ if __name__ == "__main__":
         # 行程記憶體裡（見 auth_utils/whitelist.py、request_limits/limits.py），
         # 開多個行程會讓它們各算各的。所以不用 gunicorn 的多 worker。也因為
         # 啟動方式還是 python3 app.py，Render 的啟動指令不用改。
-        #
-        # threads：同時處理的請求數。Stage 1/3 的 LLM 呼叫在背景執行緒跑，
-        # 請求本身都很短，16 個綽綽有餘；資料庫連線另外有號誌限流（見
-        # db_utils/connection.py），這裡開多也不會壓垮資料庫。
         from waitress import serve
 
-        serve(app, host="0.0.0.0", port=port, threads=16)
+        serve(app, host="0.0.0.0", port=port, **SERVER_OPTIONS)

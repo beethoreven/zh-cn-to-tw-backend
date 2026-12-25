@@ -32,7 +32,7 @@ zh-cn-to-tw/                     ← meta-repo，本機開發統一入口，本�
 ├── zh-cn-to-tw-backend/         ← 本 repo，部署到 Render（Flask）
 ├── zh-cn-to-tw-web/             ← 前端，被桌面版 App 內嵌
 ├── zh-cn-to-tw-mac/             ← macOS 桌面殼（Swift/SwiftUI + WKWebView）
-├── zh-cn-to-tw-windows/         ← Windows 桌面殼（.NET 8 WPF + WebView2）
+├── zh-cn-to-tw-windows/         ← Windows 桌面殼（WPF + WebView2）
 └── zh-cn-to-tw-ocr-service/     ← 只在使用者本機跑的 OCR 服務，被桌面殼當子行程拉起
 ```
 
@@ -75,14 +75,25 @@ Neon（資料庫）與 Render（後端）目前都在 AWS `ap-southeast-1`（新
 
 ### 請求大小與頻率的上限
 
-這個後端跑在單一行程，資料庫同時連線上限 5。沒有上限的話，一個人（或一個被偷走的 session）就能把服務拖垮，或連續開工作燒掉 LLM 額度。`request_limits/limits.py` 在請求進到路由之前檢查：
+這個後端跑在單一行程，記憶體 512 MB、資料庫同時連線上限 5，Render 與 Neon 的免費額度每月固定、用完就停到下個月。沒有上限的話，一個人（或一個被偷走的 session）就能把服務拖垮，或連續開工作燒掉 LLM 額度。`request_limits/limits.py` 在請求進到路由之前檢查：
 
-- 大小：JSON 請求 16 MB（整本書的 OCR 文字也只有十幾 MB）、直接上傳檔案 64 MB。超過回 413。
-- 頻率：每個 IP 每分鐘 600 個請求、登入每個 IP 每分鐘 20 次、會呼叫 LLM 的請求每個 session 每 10 分鐘 30 次，超過回 429 並帶 `Retry-After`。門檻設在正常使用量的好幾倍以上。
+- 大小：每個端點只收它需要的大小——Stage 1 的 JSON 16 MB（整本書的 OCR 文字也只有十幾 MB）、直接上傳檔案 64 MB、登入 64 KB、其他 1 MB，超過回 413。JSON 解析後會膨脹成好幾倍到二十幾倍的記憶體，一律放到 16 MB 的話，一個請求就可能用光主機的記憶體。waitress 自己也設了上限，太大的請求看到標頭就拒絕，不會先整份收完。
+- 頻率：每個 IP 每分鐘 600 個請求、登入每個 IP 每分鐘 20 次、會呼叫 LLM 的請求每個人每 10 分鐘 30 次（用帳號計算：重新登入就有新的 session，用它計算等於沒有上限），超過回 429 並帶 `Retry-After`。門檻設在正常使用量的好幾倍以上。
+- 對外流量：沒有登入的請求每個 IP 每天 10,000 次（登入不算、平台的健康檢查不算），超過回沒有內容的 429；登入後每個人每天用到 500 MB（包含寫進資料庫的部分）就不能再開始新的處理，正在跑的會跑完，做好的結果仍然可以下載；用到兩倍才全部拒絕。查進度的回應壓縮後才送（`request_limits/traffic.py`）。
+- 內容：一份文字最多 200 萬字、校對一次最多 60 萬字；套用範本的結果大小、修改處數、「字數 × 規則數」都有上限（`validators/text_size.py`、`pattern/engine.py`）。
+- 每個人 24 小時內最多新增 500 份工作、佔用 100 MB，同時最多跑 5 份；所有人加起來 400 MB（`db_utils/job_store.py`）。直接數資料庫裡的紀錄，重啟不會歸零。
+- 很吃記憶體的處理（整本書的版面、讀寫 Word、套用範本）照每份的用量分配記憶體，同時進行的加起來最多 250 MB；一般大小的不用等，放不下的排隊，等超過一分鐘回 503（`request_limits/memory_budget.py`）。
 - IP 取自 `CF-Connecting-IP`：Render 前面是 Cloudflare，這個標頭由 Cloudflare 寫入，呼叫端送的會被蓋掉；`X-Forwarded-For` 最左邊那段是呼叫端自己可以填的，刻意不用。
 - 計數放在行程記憶體裡。這個服務刻意只跑一個行程（授權快取、工作狀態也在記憶體裡），哪天改成多行程，要換成共用儲存。
 
-不需要登入的端點盡量不開資料庫連線：強制更新門檻整張表在記憶體快取 60 秒，`/api/jobs/active` 只數記憶體裡的工作，`/auth/login` 在 Google 憑證驗證通過之後才查資料庫。
+### 不用登入的請求不會叫醒資料庫
+
+Neon 免費方案的額度算的是資料庫醒著多久，閒置 5 分鐘才會睡。只要不用登入的請求有機會連一次資料庫，固定每幾分鐘打一次就能把整個月的額度提早用完，之後所有人都不能用。所以：
+
+- `/api/version_check` 只讀記憶體。門檻表在行程啟動時、每小時、以及管理員使用管理介面時更新（`db_utils/app_versions.py`）。在 Neon 改完門檻，打開一次管理介面就會生效，不然最晚一小時。
+- `/auth/login` 在 Google 憑證驗證通過之後才查名單，而且不認得的 email 全部加起來每天最多查 20 次（`auth_utils/whitelist.py`）；簽章不對、或已經查過確定失效的 session token 都不查。
+- 沒有工作在跑時不寫心跳，啟動後也不定期掃描：中斷的工作在有人來查的時候才判定（`db_utils/job_store.py`）。
+- `/api/jobs/active` 只數記憶體裡的工作。
 
 ### LLM：指示與內文分開、輸出有長度上限
 
@@ -92,12 +103,14 @@ Neon（資料庫）與 Render（後端）目前都在 AWS `ap-southeast-1`（新
 - 這不能保證模型一定不會被騙，所以前置處理的輸出另外有上限：不算空白的字數超過原文的 110% 再加 20 字就不採用、退回原文。前置處理只整理格式，不該多出內容。
 - 直接上傳的 Word 檔，設成「隱藏」的文字不讀：那些字在 Word 裡看不到，卻會被送給 LLM。略過的字數放在回應裡，由前端告訴使用者。
 
+上傳的 Word 檔在獨立的子行程裡讀（`output_utils/docx_worker.py`），限制記憶體與時間，也拿不到任何金鑰。.docx 是壓縮檔，幾百 KB 的檔案解開後可以用掉好幾百 MB 記憶體；在主行程裡讀，一份這種檔案就會讓所有人正在跑的工作一起中斷。
+
 ### 管理員與管理操作紀錄
 
 - 誰是管理員，看 `users.role` 是不是 1，不看角色名稱：名稱可以在管理介面改，看名稱的話，把任何角色改名成 `admin` 就會讓那個角色的人都變成管理員。
 - 最後一位啟用中的管理員不能被降級或停用。判斷前先鎖住所有啟用中的管理員，兩位管理員同時把對方降級時，不會兩邊一起成功。
 - email 一律去掉前後空白、轉小寫再存，資料庫有不分大小寫的唯一索引，同一個人不會被建成兩筆帳號。
-- 停用帳號後，授權快取不會被晚到的查詢寫回「啟用中」：清快取排在 commit 之後，查詢期間快取被清過的話，結果不寫回快取。
+- 停用帳號或改角色立刻生效，不等授權快取過期；授權快取也不會被晚到的查詢寫回舊的狀態：清快取排在 commit 之後，查詢期間快取被清過的話，結果不寫回快取。
 - 管理員的寫入操作都記進 `admin_audit_log`：時間、誰、動作代碼、對象 id、結果，刻意不記請求內容。成功的紀錄跟操作寫在同一個交易裡，操作回滾紀錄也跟著消失；非管理員呼叫管理 API 記成 `denied`。保留 180 天，用 `GET /admin/audit-log` 查詢。
 
 ### Claude 使用次數上限：每人每月，開始工作前先扣
@@ -118,7 +131,7 @@ app.py                  路由入口，也是啟動入口（waitress）
 configs/config.py       設定值與環境變數
 db_utils/               資料庫層：連線、建表與遷移、工作狀態、強制更新門檻
 auth_utils/             Google 登入驗證、session、授權
-request_limits/         請求大小與頻率的上限
+request_limits/         請求大小與頻率的上限、每人每天的流量、大型處理的記憶體額度
 jobs/ review/           Stage 1／Stage 3 的工作管理
 pattern/                Stage 2：範本解析、套用、修改報告、分析報告
 pattern.txt             Stage 2 的預設範本
@@ -127,9 +140,9 @@ pipeline/orchestrator.py  Stage 1 的簡轉繁與前置處理流程
 llm_utils/              Gemini／Claude 呼叫與 prompt
 usage/                  用量統計、每人每月 Claude 次數上限
 admin_utils/            管理員介面（使用者、權限、專案）與管理操作紀錄
-output_utils/           輸出成 .txt/.docx、讀取上傳的 Word 檔
+output_utils/           輸出成 .txt/.docx、在子行程裡讀取上傳的 Word 檔
 convert_utils/          OpenCC 簡轉繁
-validators/             輸出檢查（殘留簡體字、輸出長度）
+validators/             內容檢查（文字大小、殘留簡體字、輸出長度）
 tests/                  測試（真的 Postgres、真的 app.py；不連正式資料庫、不呼叫 LLM）
 .github/workflows/      推送時跑 tests/ 的 GitHub Actions（只跑測試，不部署）
 ```
@@ -139,7 +152,7 @@ tests/                  測試（真的 Postgres、真的 app.py；不連正式�
 - 用量統計記的是「本工具呼叫了幾次」，不是 Google／Anthropic 帳務系統的數字，兩邊會有落差。
 - Stage 3 的「套用」是逐批做字串替換，同一批裡同樣的錯字出現兩次以上，只會替換第一次出現的位置。
 - Stage 2 的規則只在單一行內比對，也不分辨詞的邊界，太短的規則容易跨詞誤中（例如「這只」會改到「這只是…」）。這正是分析報告要提醒的東西。
-- 部署會重啟服務，正在跑的工作會被標成中斷（使用者可以重試或保留部分成果）。本機跑的後端如果連的是同一個資料庫，啟動時也會把沒有心跳的未完成工作標成中斷；正在跑的工作每 20 秒更新心跳，不會被誤標。
+- 部署會重啟服務，正在跑的工作會被標成中斷（使用者可以重試或保留部分成果）。判斷方式是心跳：正在跑的工作每 20 秒更新一次，有人來查一份「執行中」但超過 90 秒沒有心跳的工作時，才標成中斷。
 
 ---
 
@@ -289,17 +302,21 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres python 
 | `SESSION_IDLE_DAYS` | `90` | 登入 session 閒置幾天後失效 |
 | `SESSION_MAX_DAYS` | `180` | 登入 session 建立幾天後一定失效 |
 | `AUTH_CACHE_TTL_SECONDS` | `30` | 授權查詢結果快取幾秒 |
-| `MAX_JSON_BODY_MB` | `16` | JSON 請求的大小上限 |
+| `MAX_JSON_BODY_MB` | `16` | Stage 1 送文字的 JSON 大小上限（其他端點固定，見 `app.py`） |
 | `MAX_UPLOAD_MB` | `64` | 直接上傳檔案的大小上限 |
+| `MAX_TEXT_CHARS` | `2000000` | 一份文字最多幾個字 |
+| `MAX_REVIEW_CHARS` | `600000` | 一次校對最多幾個字 |
 | `RATE_LIMIT_PER_IP_PER_MINUTE` | `600` | 每個 IP 每分鐘的請求數上限 |
 | `RATE_LIMIT_LOGIN_PER_IP_PER_MINUTE` | `20` | 每個 IP 每分鐘的登入次數上限 |
-| `RATE_LIMIT_LLM_PER_SESSION_PER_10_MINUTES` | `30` | 會呼叫 LLM 的請求，每個 session 每 10 分鐘的次數上限 |
-| `APP_VERSIONS_CACHE_SECONDS` | `60` | 強制更新門檻在記憶體快取幾秒 |
+| `RATE_LIMIT_ANONYMOUS_PER_IP_PER_DAY` | `10000` | 沒有登入的請求，每個 IP 每天的次數上限 |
+| `RATE_LIMIT_LLM_PER_USER_PER_10_MINUTES` | `30` | 會呼叫 LLM 的請求，每個人每 10 分鐘的次數上限 |
+| `USER_DAILY_TRAFFIC_MB` | `500` | 登入後每個人每天的傳輸量上限 |
+| `APP_VERSIONS_CACHE_SECONDS` | `60` | 管理員使用管理介面時，強制更新門檻超過幾秒就重讀 |
 | `FLASK_DEBUG` | `false` | 本機除錯模式（改用 Flask 內建伺服器），正式環境不要開 |
 
 ## Part D. API 一覽
 
-除了 `GET /api/health`、`GET /auth/status`、`GET /api/ta-notice`、`GET /api/version_check`、`GET /api/jobs/active` 以外，全部都要帶 `Authorization: Bearer <session token>`；`/admin/*` 另外要求是管理員。太大的請求回 413，太頻繁回 429 並帶 `Retry-After`，body 都是 `{"error": "..."}`。
+除了 `GET /api/health`、`GET /auth/status`、`GET /api/ta-notice`、`GET /api/version_check`、`GET /api/jobs/active` 以外，全部都要帶 `Authorization: Bearer <session token>`；`/admin/*` 另外要求是管理員。太大的請求回 413，太頻繁或超過每人上限回 429，正在忙回 503，body 都是 `{"error": "..."}`；只有沒登入的請求超過每天次數時，429 沒有內容。
 
 ### 登入
 
@@ -331,6 +348,8 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres python 
 
 - `POST /api/jobs/<job_id>/review` — 開始校對；帶 `skip_fullwidth_punct=true` 時前置處理不轉全形
 - `POST /api/jobs/direct-upload` — 直接上傳 .docx/.txt，從 Stage 2 或 Stage 3 開始；`hidden_text_chars` 是被略過的 Word 隱藏文字字數
+
+Uploaded Word files are read in a separate process (`output_utils/docx_worker.py`) with limited memory and time and no access to any key. A .docx is a compressed file: a few hundred KB can unpack to hundreds of MB of memory, and read in the main process, one such file would interrupt everyone's running jobs.
 - `GET /api/reviews/<id>` — 查詢進度與建議
 - `POST /api/reviews/<id>/apply` — 套用勾選的建議
 - `POST /api/reviews/<id>/rerun` — 重新校對一輪
@@ -377,7 +396,7 @@ zh-cn-to-tw/                     ← meta-repo, local development entry point, n
 ├── zh-cn-to-tw-backend/         ← this repo, deployed to Render (Flask)
 ├── zh-cn-to-tw-web/             ← frontend, embedded in the desktop apps
 ├── zh-cn-to-tw-mac/             ← macOS shell (Swift/SwiftUI + WKWebView)
-├── zh-cn-to-tw-windows/         ← Windows shell (.NET 8 WPF + WebView2)
+├── zh-cn-to-tw-windows/         ← Windows shell (WPF + WebView2)
 └── zh-cn-to-tw-ocr-service/     ← OCR service that runs only on the user's machine, started by the shells
 ```
 
@@ -420,14 +439,25 @@ Applying a replacement list to a script of hundreds of pages is done better by c
 
 ### Request Size and Rate Limits
 
-The backend runs as a single process with at most 5 simultaneous database connections. Without limits, one person (or one stolen session) could bring the service down or burn through LLM credit with back-to-back jobs. `request_limits/limits.py` checks each request before it reaches a route:
+The backend runs as a single process with 512 MB of memory and at most 5 simultaneous database connections, and the free Render and Neon allowances are fixed per month: once used up, the service stops until the next one. Without limits, one person (or one stolen session) could bring the service down or burn through LLM credit with back-to-back jobs. `request_limits/limits.py` checks each request before it reaches a route:
 
-- Size: JSON requests 16 MB (even a whole book of OCR text is a dozen-odd MB), direct file uploads 64 MB. Over the limit returns 413.
-- Rate: 600 requests per IP per minute, 20 sign-ins per IP per minute, 30 LLM-calling requests per session per 10 minutes; over the limit returns 429 with `Retry-After`. The thresholds are several times normal usage.
+- Size: each endpoint accepts only what it needs — Stage 1 JSON 16 MB (even a whole book of OCR text is a dozen-odd MB), direct file uploads 64 MB, sign-in 64 KB, everything else 1 MB; over the limit returns 413. Parsed JSON can take many times its size in memory, so allowing 16 MB everywhere would let a single request exhaust the host. waitress has a limit too, so an oversized request is refused from its header instead of being received in full first.
+- Rate: 600 requests per IP per minute, 20 sign-ins per IP per minute, 30 LLM-calling requests per person per 10 minutes (counted by account: signing in again gives a new session, so counting by session would be no limit at all); over the limit returns 429 with `Retry-After`. The thresholds are several times normal usage.
+- Outbound traffic: 10,000 requests per IP per day without a sign-in (signing in and the platform's health checks are not counted), then an empty 429; once signed in, a person who has used 500 MB in a day (including what is written to the database) cannot start new work, while running work finishes and finished results can still be downloaded; everything is refused only at twice that. Progress replies are sent compressed (`request_limits/traffic.py`).
+- Content: at most 2 million characters per text and 600,000 per review; applying a template also caps the result size, the number of changes, and characters × rules (`validators/text_size.py`, `pattern/engine.py`).
+- Per person per 24 hours: 500 new jobs and 100 MB stored, 5 running at once; 400 MB for everyone together (`db_utils/job_store.py`). Counted from the database rows themselves, so a restart does not reset it.
+- Memory-heavy work (a whole book's layout, reading or writing Word files, applying a template) shares a 250 MB budget, each piece taking what it needs: ordinary sizes do not wait, what does not fit queues and gets 503 after a minute (`request_limits/memory_budget.py`).
 - The IP comes from `CF-Connecting-IP`: Render sits behind Cloudflare, which writes this header and overwrites any value the caller sends; the leftmost part of `X-Forwarded-For` can be set by the caller, so it is deliberately not used.
 - Counters live in process memory. The service deliberately runs a single process (authorisation cache and job state are in memory too); if it ever becomes multi-process, the counters need shared storage.
 
-Unauthenticated endpoints avoid opening database connections where possible: the whole forced-update table is cached in memory for 60 seconds, `/api/jobs/active` only counts in-memory jobs, and `/auth/login` queries the database only after the Google credential has been verified.
+### Requests Without a Sign-in Never Wake the Database
+
+Neon's free allowance counts how long the database is awake, and it sleeps only after 5 idle minutes. If a request without a sign-in could open even one connection, calling it every few minutes would use up the month's allowance early and lock everyone out. So:
+
+- `/api/version_check` reads memory only. The threshold table is refreshed when the process starts, every hour, and when an admin uses the admin interface (`db_utils/app_versions.py`). After changing thresholds in Neon, open the admin interface once to apply them; otherwise it takes up to an hour.
+- `/auth/login` checks the user list only after the Google credential has been verified, and unknown emails get 20 lookups a day between them (`auth_utils/whitelist.py`). Session tokens with a wrong signature, or already known to be dead, are never looked up.
+- No heartbeat is written while nothing is running, and nothing is scanned after start-up: an interrupted job is recognised when someone asks for it (`db_utils/job_store.py`).
+- `/api/jobs/active` only counts in-memory jobs.
 
 ### LLM: Instructions Separate from Content, Capped Output
 
@@ -442,7 +472,7 @@ Scripts come from third parties and may contain instructions aimed at the model:
 - Who is an admin is decided by `users.role` being 1, not by the role name: names can be edited in the admin interface, and checking the name would let anyone rename a role to `admin` and turn its members into admins.
 - The last active admin cannot be demoted or deactivated. All active admins are locked before the check, so two admins demoting each other at the same time cannot both succeed.
 - Emails are trimmed and lower-cased before storage, with a case-insensitive unique index, so one person cannot end up with two accounts.
-- After an account is deactivated, a late query cannot write "active" back into the authorisation cache: the cache is cleared after the commit, and a query during which the cache was cleared does not write its result back.
+- Deactivating an account or changing its role takes effect at once, without waiting for the authorisation cache to expire, and a late query cannot write the old state back into the cache: the cache is cleared after the commit, and a query during which the cache was cleared does not write its result back.
 - Admin writes are recorded in `admin_audit_log`: time, who, action code, target id and result, deliberately without request contents. A success record is written in the same transaction as the operation, so it disappears if the operation rolls back; calls to admin APIs by non-admins are recorded as `denied`. Records are kept 180 days and queried with `GET /admin/audit-log`.
 
 ### Claude Usage Limit: Per Person per Month, Taken Before a Job Starts
@@ -463,7 +493,7 @@ app.py                  routes, and the entry point (waitress)
 configs/config.py       settings and environment variables
 db_utils/               database layer: connections, schema and migrations, job state, forced-update thresholds
 auth_utils/             Google sign-in verification, sessions, authorisation
-request_limits/         request size and rate limits
+request_limits/         request size and rate limits, daily traffic per person, memory budget for large work
 jobs/ review/           Stage 1 / Stage 3 job management
 pattern/                Stage 2: template parsing, applying, change report, analysis report
 pattern.txt             Stage 2 default template
@@ -472,9 +502,9 @@ pipeline/orchestrator.py  Stage 1 conversion and preprocessing flow
 llm_utils/              Gemini / Claude calls and prompts
 usage/                  usage statistics, per-person monthly Claude limit
 admin_utils/            admin interface (users, permissions, projects) and audit log
-output_utils/           .txt/.docx output, reading uploaded Word files
+output_utils/           .txt/.docx output, reading uploaded Word files in a child process
 convert_utils/          OpenCC conversion
-validators/             output checks (leftover Simplified characters, output length)
+validators/             content checks (text size, leftover Simplified characters, output length)
 tests/                  tests (real Postgres, real app.py; never the production database, no LLM calls)
 .github/workflows/      GitHub Actions running tests/ on push (tests only, no deploy)
 ```
@@ -484,7 +514,7 @@ tests/                  tests (real Postgres, real app.py; never the production 
 - Usage statistics count the calls this tool made, not figures from Google's or Anthropic's billing, so the two will differ.
 - Stage 3 "apply" replaces strings batch by batch; if the same typo appears twice or more in one batch, only the first occurrence is replaced.
 - Stage 2 rules match within a single line and ignore word boundaries, so very short rules can match across words (e.g. 「這只」 hits 「這只是…」). This is exactly what the analysis report is meant to flag.
-- Deploying restarts the service and running jobs are marked interrupted (users can retry or keep partial results). A local backend connected to the same database also marks unfinished jobs without a heartbeat as interrupted on start-up; running jobs refresh their heartbeat every 20 seconds and are not affected.
+- Deploying restarts the service and running jobs are marked interrupted (users can retry or keep partial results). This is decided by heartbeat: running jobs refresh theirs every 20 seconds, and a job still marked running but without one for 90 seconds is marked interrupted when someone asks for it.
 
 ---
 
@@ -634,17 +664,21 @@ Every other variable has a default (in `configs/config.py` or its own module); a
 | `SESSION_IDLE_DAYS` | `90` | idle days before a session expires |
 | `SESSION_MAX_DAYS` | `180` | days after creation when a session always expires |
 | `AUTH_CACHE_TTL_SECONDS` | `30` | seconds to cache authorisation lookups |
-| `MAX_JSON_BODY_MB` | `16` | size limit for JSON requests |
+| `MAX_JSON_BODY_MB` | `16` | size limit for the Stage 1 text JSON (other endpoints are fixed, see `app.py`) |
 | `MAX_UPLOAD_MB` | `64` | size limit for direct file uploads |
+| `MAX_TEXT_CHARS` | `2000000` | characters per text |
+| `MAX_REVIEW_CHARS` | `600000` | characters per review |
 | `RATE_LIMIT_PER_IP_PER_MINUTE` | `600` | requests per IP per minute |
 | `RATE_LIMIT_LOGIN_PER_IP_PER_MINUTE` | `20` | sign-ins per IP per minute |
-| `RATE_LIMIT_LLM_PER_SESSION_PER_10_MINUTES` | `30` | LLM-calling requests per session per 10 minutes |
-| `APP_VERSIONS_CACHE_SECONDS` | `60` | seconds to cache forced-update thresholds in memory |
+| `RATE_LIMIT_ANONYMOUS_PER_IP_PER_DAY` | `10000` | requests per IP per day without a sign-in |
+| `RATE_LIMIT_LLM_PER_USER_PER_10_MINUTES` | `30` | LLM-calling requests per person per 10 minutes |
+| `USER_DAILY_TRAFFIC_MB` | `500` | traffic per signed-in person per day |
+| `APP_VERSIONS_CACHE_SECONDS` | `60` | when an admin uses the admin interface, reload forced-update thresholds older than this |
 | `FLASK_DEBUG` | `false` | local debug mode (uses Flask's built-in server); never enable in production |
 
 ## Part D. API Reference
 
-Apart from `GET /api/health`, `GET /auth/status`, `GET /api/ta-notice`, `GET /api/version_check` and `GET /api/jobs/active`, every endpoint requires `Authorization: Bearer <session token>`; `/admin/*` also requires an admin. Oversized requests get 413 and too-frequent ones 429 with `Retry-After`, both with body `{"error": "..."}`.
+Apart from `GET /api/health`, `GET /auth/status`, `GET /api/ta-notice`, `GET /api/version_check` and `GET /api/jobs/active`, every endpoint requires `Authorization: Bearer <session token>`; `/admin/*` also requires an admin. Oversized requests get 413, too-frequent ones or those over a per-person limit 429, and 503 while busy, all with body `{"error": "..."}`; only the daily limit for requests without a sign-in answers 429 with no body.
 
 ### Sign-in
 

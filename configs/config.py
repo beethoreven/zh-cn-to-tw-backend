@@ -225,24 +225,36 @@ ALL_MODELS = {
 
 # --- 請求大小與頻率的上限（見 request_limits/） ---
 #
-# 請求大小：JSON 請求整個讀進記憶體才解析，Render 免費方案只有 512 MB，
-# 上限要壓低；Stage 1 送的是整本書 OCR 出來的文字，幾千頁的中文也只有十幾
-# MB，16 MB 綽綽有餘。直接上傳的 .docx 可能夾帶很多圖片，上限放寬，而且
-# 檔案超過 500 KB 時 Werkzeug 會先寫到暫存檔，不佔記憶體。
+# 請求大小：JSON 請求整個讀進記憶體才解析，而且解析後可以膨脹成原本的二十幾倍
+# （一串空陣列 `[],[],…`，16 MB 會變成將近 400 MB），Render 免費方案只有 512 MB。
+# 所以只有真的需要的端點才放寬：Stage 1 送的是整本書 OCR 出來的文字，幾千頁的中文
+# 也只有十幾 MB，用 MAX_JSON_BODY_MB；其他端點各自的上限寫在 app.py，預設 1 MB。
+# 直接上傳的 .docx 可能夾帶很多圖片，上限放寬，而且檔案超過 500 KB 時 Werkzeug
+# 會先寫到暫存檔，不佔記憶體。
 MAX_JSON_BODY_MB = int(os.environ.get("MAX_JSON_BODY_MB", "16"))
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "64"))
+
+# 一份文字最多幾個字：Stage 1 的結果、直接上傳的檔案、套用範本後的結果共用。
+# 一整套劇本大約幾十萬字，200 萬字遠大於實際會用到的量。校對另外設得比較低：
+# 每批都要把進度寫回去、前端也一直在輪詢，傳輸量跟字數的平方成正比。
+MAX_TEXT_CHARS = int(os.environ.get("MAX_TEXT_CHARS", "2000000"))
+MAX_REVIEW_CHARS = int(os.environ.get("MAX_REVIEW_CHARS", "600000"))
 
 # 頻率：只擋洪水式的濫用，正常使用碰不到。前端輪詢進度每 4～5 秒一次，
 # 同時跑兩個階段每分鐘也不到 30 個請求。
 # - 每個 IP 每分鐘的請求總數（同一個網路出口的人共用這個額度）。
 # - /auth/login 另外再壓一層：一個人一次登入只打一次。
-# - 會呼叫 LLM（要花錢）的請求，每個 session 每 10 分鐘的次數。
+# - 沒有登入的請求，每個 IP 每天的總數。Render 免費方案每月的對外流量是固定的，
+#   只限制每分鐘的話，一直打不停幾天就能用完。App 開著時每 5 分鐘打一次
+#   /api/health，一天不到 300 次。
+# - 會呼叫 LLM（要花錢）的請求，每個人每 10 分鐘的次數。
+# - 登入後每個人每天的傳輸量，見 request_limits/traffic.py。
 RATE_LIMIT_PER_IP_PER_MINUTE = int(os.environ.get("RATE_LIMIT_PER_IP_PER_MINUTE", "600"))
 RATE_LIMIT_LOGIN_PER_IP_PER_MINUTE = int(os.environ.get("RATE_LIMIT_LOGIN_PER_IP_PER_MINUTE", "20"))
-RATE_LIMIT_LLM_PER_SESSION_PER_10_MINUTES = int(
-    os.environ.get("RATE_LIMIT_LLM_PER_SESSION_PER_10_MINUTES", "30")
-)
+RATE_LIMIT_ANONYMOUS_PER_IP_PER_DAY = int(os.environ.get("RATE_LIMIT_ANONYMOUS_PER_IP_PER_DAY", "10000"))
+RATE_LIMIT_LLM_PER_USER_PER_10_MINUTES = int(os.environ.get("RATE_LIMIT_LLM_PER_USER_PER_10_MINUTES", "30"))
+USER_DAILY_TRAFFIC_MB = int(os.environ.get("USER_DAILY_TRAFFIC_MB", "500"))
 
-# 強制更新門檻（app_versions）在記憶體快取多久。版本檢查不需要登入，快取
-# 讓它不必每次都開資料庫連線；改了門檻最晚這麼久之後生效。
+# 強制更新門檻（app_versions）在記憶體裡的這份超過幾秒，管理員使用管理介面時就重讀
+# （見 db_utils/app_versions.py）。
 APP_VERSIONS_CACHE_SECONDS = int(os.environ.get("APP_VERSIONS_CACHE_SECONDS", "60"))

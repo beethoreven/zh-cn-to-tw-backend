@@ -2,9 +2,8 @@
 讀取路徑，Neon（jobs 表，kind="pattern_analysis"）是重啟後的復原路徑。
 
 刻意做成獨立的一筆紀錄、有自己的 status，而不是掛在套用結果那個 job
-上的一個欄位：這樣伺服器重啟時，db_utils/job_store.mark_stale_as_interrupted
-會把沒人在跑的分析自動標成 interrupted，前端就知道要提示使用者重新分析，
-不會永遠停在「分析中」。只存在記憶體裡的工作狀態，重啟之後就沒有任何
+上的一個欄位：這樣伺服器重啟後，db_utils/job_store.load 讀到沒人在跑的分析
+會標成 interrupted，前端就知道要提示使用者重新分析，不會永遠停在「分析中」。只存在記憶體裡的工作狀態，重啟之後就沒有任何
 執行緒會再推進它，資料庫裡卻還寫著 running。
 
 寫入只會發生在同一個 process 的背景執行緒裡（建立後馬上開始跑），沒有
@@ -35,14 +34,33 @@ def _active_ids() -> list[str]:
 job_store.register_active_source(_active_ids)
 
 
-def _persist(analysis_id: str, *, force: bool = True) -> None:
+def _finished_ids() -> list[str]:
+    with _lock:
+        return [k for k, v in _analyses.items() if v["status"] in job_store.TERMINAL_STATUSES]
+
+
+def _drop(key: str) -> bool:
+    # 在鎖裡再確認一次沒人剛用過：get_analysis 也是在同一把鎖裡記下使用時間，
+    # 所以正在操作的那一份不會在讀到之後、寫回去之前被移走
+    with _lock:
+        record = _analyses.get(key)
+        if record is None or record["status"] not in job_store.TERMINAL_STATUSES or job_store.recently_used(key):
+            return False
+        del _analyses[key]
+        return True
+
+
+job_store.register_finished_source(_finished_ids, _drop)
+
+
+def _persist(analysis_id: str, *, force: bool = True, partial: bool = False) -> None:
     with _lock:
         record = _analyses.get(analysis_id)
         snapshot = dict(record) if record else None
     if snapshot is None:
         return
     job_store.save(
-        analysis_id, _KIND, snapshot["status"], snapshot.get("user_email"), snapshot, force=force
+        analysis_id, _KIND, snapshot["status"], snapshot.get("user_email"), snapshot, force=force, partial=partial
     )
 
 
@@ -69,6 +87,7 @@ def get_analysis(analysis_id: str) -> dict | None:
     with _lock:
         record = _analyses.get(analysis_id)
         if record is not None:
+            job_store.mark_used(analysis_id)
             return dict(record)
     return job_store.load(analysis_id)
 
@@ -100,7 +119,7 @@ def set_partial_items(analysis_id: str, items: list[dict]) -> None:
         if record is None:
             return
         record["items"] = list(items)
-    _persist(analysis_id)
+    _persist(analysis_id, partial=True)
 
 
 def set_result(analysis_id: str, items: list[dict]) -> None:

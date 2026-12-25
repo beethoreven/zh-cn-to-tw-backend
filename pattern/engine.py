@@ -27,12 +27,26 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from configs import config
 from pattern.template import PUNCT_MAP, CompiledTemplate
 
 _DIGIT = re.compile(r"[0-9]")
 
+# 一次套用的工作量上限。範本是使用者自己帶來的，沒有上限的話，一條「一個字換成
+# 一萬個字」的規則就能讓結果膨脹到用光記憶體；每一處修改都要記位置、寫進報告，
+# 處數太多也一樣。實際的劇本通常只有幾十到幾百處規則修改。
+MAX_RULE_HITS = 20_000
+MAX_PUNCT_CONVERTED = 300_000
+# 比對時間跟「字數 × 規則數」成正比，而且比對一行的期間整個行程都停著等它。預設
+# 範本（一百多條）套用在長度剛好到上限的文字上仍然在範圍內。
+MAX_CHARS_TIMES_RULES = 300_000_000
 
-@dataclass
+
+class TooMuchWork(ValueError):
+    """超過上面的上限，整份不套用。訊息會直接顯示給使用者。"""
+
+
+@dataclass(slots=True)
 class RuleHit:
     source: str
     target: str
@@ -40,7 +54,7 @@ class RuleHit:
     end: int
 
 
-@dataclass
+@dataclass(slots=True)
 class LineChange:
     line_index: int  # 在整份文字 split("\n") 裡的位置
     para_no: int  # 輸出文字的段落編號（非空行從 1 起算）；處理後變空行的是 0
@@ -89,7 +103,11 @@ def to_fullwidth_punct(line: str) -> str:
     return _convert_punct(line, {})[0]
 
 
-def _apply_rules(line: str, compiled: CompiledTemplate) -> tuple[str, list[RuleHit]]:
+def _apply_rules(
+    line: str, compiled: CompiledTemplate, hits_left: int, chars_left: int
+) -> tuple[str, list[RuleHit]]:
+    """hits_left／chars_left：這份文字還剩多少額度。邊比對邊檢查，超過就停，不等到
+    把整行接起來才發現太大。"""
     if compiled.regex is None:
         return line, []
     out = []
@@ -106,28 +124,48 @@ def _apply_rules(line: str, compiled: CompiledTemplate) -> tuple[str, list[RuleH
         hits.append(RuleHit(source, target, out_len, out_len + len(target)))
         out_len += len(target)
         cursor = match.end()
+        if len(hits) > hits_left:
+            raise TooMuchWork(
+                f"這份範本會改到超過 {MAX_RULE_HITS:,} 個地方，請檢查有沒有太短的規則，或把文字分成幾份"
+            )
+        if out_len > chars_left:
+            raise TooMuchWork(f"套用範本之後的內容會超過 {config.MAX_TEXT_CHARS:,} 字，請檢查規則，或把文字分成幾份")
     out.append(line[cursor:])
     return "".join(out), hits
 
 
+def punct_mb(text: str) -> float:
+    """轉換半形標點另外要用多少記憶體（MB）：每一個都要記位置、在報告裡標出來，實測
+    0.32 KB。"""
+    return min(sum(text.count(ch) for ch in PUNCT_MAP), MAX_PUNCT_CONVERTED) * 0.32 / 1e3
+
+
 def run(text: str, compiled: CompiledTemplate) -> PatternResult:
+    """超過工作量上限（見檔案開頭）拋 TooMuchWork。"""
+    if len(text) * len(compiled.rules) > MAX_CHARS_TIMES_RULES:
+        raise TooMuchWork("範本規則太多、文字又太長，沒辦法一次處理，請減少規則或把文字分成幾份")
     rule_counts = {rule.source: 0 for rule in compiled.rules}
     punct_counts: dict[str, int] = {}
     lines = text.split("\n")
     finals = []
     changes = []
     total_punct = skipped_punct = 0
+    hits_left, chars_left = MAX_RULE_HITS, config.MAX_TEXT_CHARS
 
     for index, original in enumerate(lines):
         line, punct_positions, skipped = _convert_punct(original, punct_counts)
         converted = len(punct_positions)
         before_rules = line
-        line, hits = _apply_rules(line, compiled)
+        line, hits = _apply_rules(line, compiled, hits_left, chars_left)
+        hits_left -= len(hits)
+        chars_left -= len(line)
         # 規則替換會改變長度，標點位置要換算成替換後的位置，報告標記才會對
         if hits and punct_positions:
             punct_positions = _shift_positions(punct_positions, before_rules, hits)
         finals.append(line)
         total_punct += converted
+        if total_punct > MAX_PUNCT_CONVERTED:
+            raise TooMuchWork(f"半形標點超過 {MAX_PUNCT_CONVERTED:,} 個，請把文字分成幾份處理")
         skipped_punct += skipped
         for hit in hits:
             rule_counts[hit.source] += 1

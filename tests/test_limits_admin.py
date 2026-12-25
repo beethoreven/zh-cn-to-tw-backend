@@ -88,7 +88,8 @@ check("413 carries the CORS header for the desktop origin", r.headers.get("Acces
 
 r = client.post("/api/jobs/direct-upload", data={"file": (__import__("io").BytesIO(b"a" * (20 * 1024 * 1024)), "big.txt")},
                 content_type="multipart/form-data", headers={**auth(token_a), "CF-Connecting-IP": "203.0.113.11"})
-check("20 MB upload to the upload endpoint is accepted", r.status_code == 202, (r.status_code, r.data[:200]))
+check("20 MB passes the upload endpoint's size limit (the text itself is then too long: 400)",
+      r.status_code == 400 and "內容太長" in r.get_json()["error"], (r.status_code, r.data[:200]))
 
 r = client.post("/api/jobs/direct-upload", data={"file": (__import__("io").BytesIO(b"a" * (65 * 1024 * 1024)), "huge.txt")},
                 content_type="multipart/form-data", headers={**auth(token_a), "CF-Connecting-IP": "203.0.113.12"})
@@ -126,11 +127,13 @@ statuses = [client.post("/api/jobs/from-ocr-text", json={}, headers={**auth(toke
             for _ in range(30)]
 check("30 Stage 1 starts in 10 minutes reach the view (400: no pages)", statuses == [400] * 30, set(statuses))
 r = client.post("/api/jobs/from-ocr-text", json={}, headers={**auth(token_a), "CF-Connecting-IP": "198.51.100.5"})
-check("31st LLM request on the same session -> 429", r.status_code == 429, r.status_code)
+check("31st LLM request by the same person -> 429", r.status_code == 429, r.status_code)
+r = client.post("/api/jobs/from-ocr-text", json={}, headers={**auth(sessions.create_session("admin.a@example.com")), "CF-Connecting-IP": "198.51.100.8"})
+check("signing in again does not give a fresh budget", r.status_code == 429, r.status_code)
 r = client.post("/api/jobs/1/review", json={}, headers={**auth(token_a), "CF-Connecting-IP": "198.51.100.6"})
-check("other LLM endpoints share that session's budget", r.status_code == 429, r.status_code)
+check("other LLM endpoints share that person's budget", r.status_code == 429, r.status_code)
 r = client.post("/api/jobs/from-ocr-text", json={}, headers={**auth(token_u), "CF-Connecting-IP": "198.51.100.5"})
-check("another session is unaffected", r.status_code == 400, r.status_code)
+check("another person is unaffected", r.status_code == 400, r.status_code)
 r = client.post("/api/jobs/doesnotexist/pattern", json={}, headers={**auth(token_a), "CF-Connecting-IP": "198.51.100.7"})
 check("non-LLM endpoints are not counted in that budget", r.status_code != 429, r.status_code)
 
@@ -164,6 +167,12 @@ check("/auth/status with an old-format (unsigned 64-char) token: 401 and no DB c
 _unknown = "3" * 64 + sessions._sign("3" * 64)
 r, n = connections_for(lambda: client.get("/auth/status", headers={**ip, "Authorization": f"Bearer {_unknown}"}))
 check("/auth/status with a correctly signed but unknown token does query (401)", r.status_code == 401 and n == 1, (r.status_code, n))
+total = 0
+for path in ("/auth/status", "/api/options"):
+    r, n = connections_for(lambda: client.get(path, headers={**ip, "Authorization": f"Bearer {_unknown}"}))
+    total += n + (r.status_code != 401)
+r, n = connections_for(lambda: client.post("/auth/logout", headers={**ip, "Authorization": f"Bearer {_unknown}"}))
+check("...once: after that the same dead token never queries again", total == 0 and n == 0, (total, n))
 r, n = connections_for(lambda: client.get("/auth/status", headers={**ip, "Authorization": f"Bearer {token_a}"}))
 check("/auth/status with a real session still works", r.status_code == 200 and r.get_json()["authorized"], r.data)
 r, n = connections_for(lambda: client.post("/auth/logout", headers={**ip, "Authorization": "Bearer ' OR 1=1 --"}))
@@ -181,7 +190,7 @@ check("/api/jobs/active counts in-memory jobs without the DB", r.get_json().get(
       (r.data, n))
 job_store._active_sources.pop()
 
-app_versions._cached_at = None
+app_versions.refresh()
 r = client.get("/api/version_check?os=macos&os_version=windows&major=1&minor=0", headers=ip)
 check("an empty threshold table blocks nobody", r.get_json().get("force_update") is False, r.data)
 
@@ -191,17 +200,16 @@ cur.execute("INSERT INTO app_versions (os, os_version, latest_major, latest_mino
             "VALUES ('macos', '11+', 2, 2, 2, 0), ('windows', 'default', 2, 2, 2, 1)")
 conn.commit()
 conn.close()
-app_versions._cached_at = None
-r, n = connections_for(lambda: client.get("/api/version_check?os=macos&os_version=11%2B&major=1&minor=9", headers=ip))
-check("first version check loads the table once", n == 1 and r.get_json()["force_update"] is True, (n, r.data))
+check("refresh() loads the table", app_versions.refresh() is True)
+app_versions._cached_at = time.monotonic() - 86400  # however old the copy in memory is
 total = 0
-for i in range(40):
+for i in range(100):
     r, n = connections_for(lambda: client.get(
         f"/api/version_check?os=windows&os_version=probe{i}&major=1&minor=0", headers=ip))
     total += n
-check("40 more checks with varying parameters: no DB connection", total == 0, total)
-r, n = connections_for(lambda: client.get("/api/version_check?os=windows&os_version=default&major=2&minor=0", headers=ip))
-check("cached thresholds still answer correctly", r.get_json().get("force_update") is True and n == 0, r.data)
+check("100 version checks, no matter how old the copy is: no DB connection", total == 0, total)
+r, n = connections_for(lambda: client.get("/api/version_check?os=macos&os_version=11%2B&major=1&minor=9", headers=ip))
+check("the thresholds in memory still answer correctly", r.get_json().get("force_update") is True and n == 0, r.data)
 for label, qs in [
     ("an unknown os/os_version combination", "os=macos&os_version=windows&major=9&minor=9"),
     ("a missing os_version", "os=macos&major=9&minor=9"),
@@ -212,24 +220,29 @@ for label, qs in [
     body = r.get_json()
     check(f"{label} is forced to update with status 200", r.status_code == 200 and body["force_update"] is True
           and body["min_version"] == "2.1", (r.status_code, r.data))
-app_versions._cached_at = time.monotonic() - 3600
-r, n = connections_for(lambda: client.get("/api/version_check?os=macos&os_version=11%2B&major=2&minor=2", headers=ip))
-check("after the cache expires it reloads once", n == 1 and r.get_json()["force_update"] is False, (n, r.data))
+
+conn = harness.raw_conn()
+cur = conn.cursor()
+cur.execute("UPDATE app_versions SET min_major = 9 WHERE os = 'macos'")
+conn.commit()
+conn.close()
+client.get("/admin/permissions", headers={**auth(token_u), **ip})
+r = client.get("/api/version_check?os=macos&os_version=11%2B&major=2&minor=2", headers=ip)
+check("a non-admin opening the admin API does not reload", r.get_json()["force_update"] is False, r.data)
+client.get("/admin/permissions", headers={**auth(token_a), **ip})
+r = client.get("/api/version_check?os=macos&os_version=11%2B&major=2&minor=2", headers=ip)
+check("an admin opening the admin interface makes new thresholds take effect", r.get_json()["force_update"] is True, r.data)
+r, n = connections_for(lambda: client.get("/admin/permissions", headers={**auth(token_a), **ip}))
+r2, n2 = connections_for(lambda: client.get("/admin/permissions", headers={**auth(token_a), **ip}))
+check("...without reloading on every admin request", n == n2, (n, n2))
+
 app_versions._cached_at = time.monotonic() - 3600
 real_load = app_versions._load_all
 app_versions._load_all = lambda: (_ for _ in ()).throw(RuntimeError("db down"))
+check("if reloading fails, refresh() says so", app_versions.refresh() is False)
 r = client.get("/api/version_check?os=macos&os_version=11%2B&major=1&minor=0", headers=ip)
-check("if reloading fails, the previous thresholds are used", r.status_code == 200 and r.get_json()["force_update"] is True,
+check("...and the previous thresholds are used", r.status_code == 200 and r.get_json()["force_update"] is True,
       (r.status_code, r.data))
-failing_calls = []
-def failing_load():
-    failing_calls.append(1)
-    raise RuntimeError("db down")
-app_versions._cached_at = time.monotonic() - 3600
-app_versions._load_all = failing_load
-for _ in range(5):
-    client.get("/api/version_check?os=macos&os_version=11%2B&major=1&minor=0", headers=ip)
-check("while the DB is down, only one reload attempt per cache window", len(failing_calls) == 1, len(failing_calls))
 
 # two reloads overlap: the one that started first finishes last and must not overwrite the newer one
 import threading as _threading
@@ -244,26 +257,31 @@ def ordered_load():
     return {("macos", "11+"): {"latest_major": 2, "latest_minor": 3, "min_major": 2, "min_minor": 3}}
 app_versions._cached_at = time.monotonic() - 3600
 app_versions._load_all = ordered_load
-slow_result = []
-t = _threading.Thread(target=lambda: slow_result.append(app_versions.get_policies()[("macos", "11+")]))
+t = _threading.Thread(target=app_versions.refresh)
 t.start()
 for _ in range(500):
     if order:
         break
     time.sleep(0.01)
 time.sleep(0.01)
-fast = app_versions.get_policies()[("macos", "11+")]
+app_versions.refresh()
 first_may_finish.set()
 t.join(5)
-check("overlapping reloads: the later-started load wins", app_versions._cached_policies[("macos", "11+")]["min_minor"] == 3
-      and fast["min_minor"] == 3, app_versions._cached_policies)
-check("the slow, older load returns the newer cached answer instead of its own", slow_result and slow_result[0]["min_minor"] == 3,
-      slow_result)
+check("overlapping reloads: the later-started load wins", app_versions.get_policies()[("macos", "11+")]["min_minor"] == 3,
+      app_versions._cached_policies)
 app_versions._cached_at = None
 app_versions._load_all = lambda: (_ for _ in ()).throw(RuntimeError("db down"))
 r = client.get("/api/version_check?os=macos&os_version=windows&major=1&minor=0", headers=ip)
 check("thresholds never loaded: not blocked", r.status_code == 200 and r.get_json().get("force_update") is False,
       (r.status_code, r.data))
+# right after a start, a check that arrives before the first load has finished waits for it
+app_versions._first_attempt_done.clear()
+app_versions._load_all = lambda: (time.sleep(0.5), real_load())[1]
+t = _threading.Thread(target=app_versions.refresh)
+t.start()
+r = client.get("/api/version_check?os=windows&os_version=default&major=1&minor=0", headers=ip)
+t.join(5)
+check("a check arriving during the first load gets the real answer", r.get_json().get("force_update") is True, r.data)
 app_versions._load_all = real_load
 db_connection.psycopg2.connect = real_connect
 
@@ -353,6 +371,7 @@ conn1.close()
 th.join(10)
 check("...and then refuses, leaving one admin", outcome.get("result") == "LastAdminError", outcome)
 check("exactly one active admin remains", sum(1 for u in admin_users.list_users() if u["role"] == 1 and u["status"] == "active") == 1)
+token_a = sessions.create_session("b@example.com")  # A was demoted above; B is the admin from here on
 
 mixed = admin_users.create_user("Mixed@Example.com", "M", 2, "active", actor_email="seed@test")
 old_token = sessions.create_session("MIXED@example.com")  # a session stored with Google's original casing

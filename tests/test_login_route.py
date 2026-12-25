@@ -24,7 +24,7 @@ fn.decorator_list = []
 module = ast.Module(body=[fn], type_ignores=[])
 
 created = []
-fake_whitelist = types.SimpleNamespace(normalize_email=lambda e: e.strip().lower(), is_permitted_user=lambda e: True, is_admin_user=lambda e: False)
+fake_whitelist = types.SimpleNamespace(normalize_email=lambda e: e.strip().lower(), is_permitted_at_login=lambda e: True, is_admin_user=lambda e: False)
 fake_sessions = types.SimpleNamespace(create_session=lambda e: created.append(e) or "session-token-for-test")
 ns = {"request": request, "jsonify": jsonify, "auth": tn.auth, "whitelist": fake_whitelist, "sessions": fake_sessions}
 exec(compile(module, "app.py:auth_login", "exec"), ns)
